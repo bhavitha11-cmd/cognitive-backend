@@ -231,6 +231,8 @@ class ProjectService:
                     f"Project with Part Number '{update_data['project_code']}' already exists"
                 )
 
+        task_count, cc = self._get_task_counts(id)
+
         # Validate department if changed
         if "department_id" in update_data and update_data["department_id"] != project.department_id:
             if update_data["department_id"] is not None:
@@ -241,9 +243,22 @@ class ProjectService:
                 if not getattr(dept, "is_active", True):
                     raise ValueError(f"Department with id {update_data['department_id']} is not active")
                 
-                task_count, _ = self._get_task_counts(id)
                 if task_count > 0:
                     raise ValueError("Cannot change the department of a project that has tasks created under it.")
+
+        # Validate estimated_hours editability (editable only before tasks exist)
+        if "estimated_hours" in update_data:
+            if update_data["estimated_hours"] is None:
+                update_data.pop("estimated_hours")
+            elif task_count > 0:
+                requested_hours = round(float(update_data["estimated_hours"]), 2)
+                current_hours = round(float(project.estimated_hours or 0.0), 2)
+                if requested_hours != current_hours:
+                    raise ValueError(
+                        "Cannot manually update estimated hours once tasks exist on this part. "
+                        "Update task estimated hours instead."
+                    )
+                update_data.pop("estimated_hours")
 
         # Validate client if changed
         if "client_id" in update_data:
@@ -295,8 +310,13 @@ class ProjectService:
                 old_value=old_values,
                 new_value=update_data,
             )
-            tc, cc = self._get_task_counts(id)
-            return self._to_response(project, task_count=tc, completed_task_count=cc)
+            if project.parent_project_id and any(
+                k in update_data for k in ("estimated_hours", "planned_start_date", "planned_end_date", "is_active")
+            ):
+                from app.services.parent_project_metrics_service import ParentProjectMetricsService
+                ParentProjectMetricsService.recalculate(self.db, project.parent_project_id)
+            self.db.commit()
+            return self._to_response(project, task_count=task_count, completed_task_count=cc)
         except Exception:
             self.db.rollback()
             raise

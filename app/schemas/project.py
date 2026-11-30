@@ -67,12 +67,13 @@ class ProjectUpdate(BaseModel):
     client_id: uuid.UUID | None = None
     project_manager_id: uuid.UUID | None = None
     department_id: uuid.UUID | None = None
-    # NOTE: status, actual_start_date, actual_end_date, estimated_hours
-    # are system-managed and cannot be set manually via API update.
+    # NOTE: status, actual_start_date, and actual_end_date are system-managed.
+    # estimated_hours is editable only while a part has no active tasks.
     priority: str | None = None
     is_billable: bool | None = None
     planned_start_date: date | None = None
     planned_end_date: date | None = None
+    estimated_hours: float | None = Field(None, ge=0)
     contract_hours: float | None = Field(None, ge=0)
     invoice_status: str | None = None
     tok_form: str | None = Field(None, max_length=5000)

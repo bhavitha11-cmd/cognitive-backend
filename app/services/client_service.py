@@ -15,7 +15,21 @@ class ClientService:
         self.current_user_id = current_user_id
 
     def _to_response(self, client: Client) -> ClientResponse:
-        project_count = len(client.projects) if client.projects is not None else 0
+        from app.models.parent_project import ParentProject
+        parent_count = self.repo.db.scalar(
+            select(func.count(ParentProject.id)).where(
+                ParentProject.client_id == client.id,
+                ParentProject.is_active == True,  # noqa: E712
+            )
+        ) or 0
+        if parent_count == 0 and client.projects:
+            project_count = sum(
+                1 for p in client.projects
+                if getattr(p, "is_active", True) and getattr(p, "parent_project_id", None) is None
+            )
+        else:
+            project_count = parent_count
+
         response = ClientResponse.model_validate(client)
         response.project_count = project_count
         return response
@@ -29,7 +43,35 @@ class ClientService:
     ) -> tuple[list[ClientResponse], int]:
         clients = self.repo.get_all(skip=skip, limit=limit, search=search, is_active=is_active)
         total = self.repo.count(search=search, is_active=is_active)
-        return [self._to_response(c) for c in clients], total
+        if not clients:
+            return [], total
+
+        from app.models.parent_project import ParentProject
+
+        client_ids = [c.id for c in clients]
+        parent_counts_stmt = (
+            select(ParentProject.client_id, func.count(ParentProject.id))
+            .where(
+                ParentProject.client_id.in_(client_ids),
+                ParentProject.is_active == True,  # noqa: E712
+            )
+            .group_by(ParentProject.client_id)
+        )
+        parent_count_map = dict(self.repo.db.execute(parent_counts_stmt).all())
+
+        responses = []
+        for c in clients:
+            count = parent_count_map.get(c.id, 0)
+            if count == 0 and c.projects:
+                count = sum(
+                    1 for p in c.projects
+                    if getattr(p, "is_active", True) and getattr(p, "parent_project_id", None) is None
+                )
+            resp = ClientResponse.model_validate(c)
+            resp.project_count = count
+            responses.append(resp)
+
+        return responses, total
 
     def get_by_id(self, id: UUID) -> ClientResponse:
         client = self.repo.get_by_id(id)
@@ -158,14 +200,20 @@ class ClientService:
             raise ValueError(f"Client with id {id} not found")
 
         # Check no active projects linked to this client
-        active_project_count = 0
-        if client.projects:
-            active_project_count = sum(
-                1 for p in client.projects if getattr(p, "is_active", True)
+        from app.models.parent_project import ParentProject
+        active_parent_count = self.repo.db.scalar(
+            select(func.count(ParentProject.id)).where(
+                ParentProject.client_id == client.id,
+                ParentProject.is_active == True,  # noqa: E712
             )
-        if active_project_count:
+        ) or 0
+        active_part_count = sum(
+            1 for p in (client.projects or []) if getattr(p, "is_active", True)
+        )
+        total_active = active_parent_count + active_part_count
+        if total_active:
             raise ValueError(
-                f"Cannot delete client '{client.name}': {active_project_count} active project(s) are linked. "
+                f"Cannot delete client '{client.name}': {total_active} active project(s) or part(s) are linked. "
                 f"Reassign or close them first."
             )
 

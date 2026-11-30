@@ -70,7 +70,6 @@ class ProjectMetricsService:
         ).all()
 
         # ── 2. Compute derived values ────────────────────────────────────────
-        new_estimated_hours  = cls._compute_estimated_hours(tasks)
         new_actual_hours     = cls._compute_actual_hours(tasks)
         new_actual_start     = cls._compute_actual_start(tasks)
         new_actual_end       = cls._compute_actual_end(tasks)
@@ -78,11 +77,13 @@ class ProjectMetricsService:
         new_status           = cls._compute_status(tasks)
 
         if tasks:
-            new_planned_start = cls._compute_planned_start(tasks)
-            new_planned_end   = cls._compute_planned_end(tasks)
+            new_estimated_hours = cls._compute_estimated_hours(tasks)
+            new_planned_start   = cls._compute_planned_start(tasks)
+            new_planned_end     = cls._compute_planned_end(tasks)
         else:
-            new_planned_start = project.planned_start_date
-            new_planned_end   = project.planned_end_date
+            new_estimated_hours = round(float(project.estimated_hours or 0.0), 2)
+            new_planned_start   = project.planned_start_date
+            new_planned_end     = project.planned_end_date
 
         # ── 3. Capture old values for audit ─────────────────────────────────
         old_values = {
