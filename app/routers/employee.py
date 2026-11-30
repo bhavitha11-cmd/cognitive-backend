@@ -1,3 +1,4 @@
+from typing import Literal
 import uuid as uuid_lib
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
@@ -184,7 +185,7 @@ def offboard_check(id: str, service=Depends(_get_service)):
              dependencies=[Depends(require_permission("HR", "activate"))])
 def offboard_confirm(
     id: str,
-    final_status: str = Query("RESIGNED", description="Final status", enum=["RESIGNED", "TERMINATED"]),
+    final_status: Literal["RESIGNED", "TERMINATED"] = Query("RESIGNED", description="Final status"),
     service=Depends(_get_service),
 ):
     try:
