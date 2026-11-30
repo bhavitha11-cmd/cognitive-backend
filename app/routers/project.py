@@ -125,7 +125,11 @@ def recalculate_all_projects(
 def list_holidays(db: Session = Depends(get_db)):
     from app.models.holiday import Holiday
     from sqlalchemy import select
-    holidays = db.scalars(select(Holiday.date).order_by(Holiday.date)).all()
+    holidays = db.scalars(
+        select(Holiday.date)
+        .where(Holiday.is_active == True, Holiday.affects_working_days == True)
+        .order_by(Holiday.date)
+    ).all()
     return APIResponse(
         success=True,
         message="Holidays retrieved successfully",

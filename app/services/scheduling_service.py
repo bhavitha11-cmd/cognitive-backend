@@ -31,7 +31,7 @@ class SchedulingService:
 
     @classmethod
     def calculate_working_hours(cls, start_date: date, end_date: date, db: Session) -> float:
-        return float(WorkingDayEngine.count_working_days(start_date, end_date, db) * 8)
+        return WorkingDayEngine.calculate_working_hours(start_date, end_date, db)
 
     @classmethod
     def calculate_end_date(cls, start_date: date, estimated_hours: float, db: Session) -> date:

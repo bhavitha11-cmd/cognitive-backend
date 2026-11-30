@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,6 +13,7 @@ from app.database.session import get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.calendar_settings import CalendarSettings
 from app.schemas.common import APIResponse
+from app.services.scheduling_service import SchedulingService
 
 
 router = APIRouter(
@@ -198,4 +200,29 @@ def update_settings(
         success=True,
         message="Calendar settings updated",
         data=CalendarSettingsResponse.model_validate(settings).model_dump(),
+    )
+
+
+@router.get(
+    "/working-hours",
+    response_model=APIResponse,
+    dependencies=[Depends(get_current_user)],
+)
+def get_working_hours(
+    start_date: date = Query(..., description="Start date (YYYY-MM-DD)"),
+    end_date: date = Query(..., description="End date (YYYY-MM-DD)"),
+    db: Session = Depends(get_db),
+):
+    """Return working hours between two dates using the ERP calendar
+    settings (weekends, weekly-off rules and active holidays)."""
+    if start_date > end_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start_date must be on or before end_date",
+        )
+    working_hours = SchedulingService.calculate_working_hours(start_date, end_date, db)
+    return APIResponse(
+        success=True,
+        message="Working hours calculated",
+        data={"working_hours": working_hours, "start_date": str(start_date), "end_date": str(end_date)},
     )

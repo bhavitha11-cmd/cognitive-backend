@@ -133,6 +133,14 @@ class WorkingDayEngine:
         return count
 
     @classmethod
+    def calculate_working_hours(cls, start: date, end: date, db: Session) -> float:
+        if start > end:
+            return 0.0
+        days = cls.count_working_days(start, end, db)
+        daily_hours = cls._get_daily_hours(db)
+        return float(days * daily_hours)
+
+    @classmethod
     def calculate_end_date(cls, start: date, hours: float, db: Session) -> date:
         if hours <= 0:
             return start
