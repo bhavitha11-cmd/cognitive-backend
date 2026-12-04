@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.org_time import business_date
 from app.models.attendance import Attendance
 from app.models.employee import Employee
 from app.models.project import Project
@@ -114,8 +115,8 @@ class WorkSessionService:
                     },
                 )
 
-        # Rule 6: Check attendance — must be clocked in today
-        today = datetime.now(timezone.utc).date()
+        # Rule 6: Check attendance — must be clocked in today (org business date)
+        today = business_date()
         attendance = self.db.scalar(
             select(Attendance).where(
                 Attendance.employee_id == employee_id,
@@ -308,8 +309,8 @@ class WorkSessionService:
 
         now = datetime.now(timezone.utc)
         if session.status == "RUNNING":
-            diff = (now - session.start_time).total_seconds() / 60.0
-            session.duration_minutes += int(diff)
+            elapsed_secs = self._elapsed_seconds(session.start_time, now)
+            session.duration_minutes += int(elapsed_secs // 60)
 
         session.end_time = now
         session.status = "COMPLETED"
@@ -317,26 +318,26 @@ class WorkSessionService:
         if remarks:
             session.remarks = remarks
 
-        # Rule 4: Update task actual_hours from ALL completed sessions
-        self._recompute_task_actual_hours(session.task_id)
-
-        # Rule 5: If employee marks the task itself as complete, update Task status
-        if mark_task_complete:
-            task = self.db.get(Task, session.task_id)
-            if task and task.status not in ("COMPLETED", "CANCELLED"):
-                task.status = "COMPLETED"
-                if not task.actual_end_date:
-                    task.actual_end_date = now.date()
-                if not task.actual_delivery_date:
-                    task.actual_delivery_date = now.date()
-                task.progress = 1.0  # Numeric(5,4): 1.0 = 100%
-                self.db.flush()
+        task_date = business_date(now)
 
         try:
-            # Generate a time entry from the completed session as part of the
-            # same transaction — if this fails we must NOT commit a COMPLETED
-            # session with no corresponding time record (would corrupt hours).
+            # Generate/merge the time entry BEFORE recomputing task.actual_hours
+            # so the completed session's hours are immediately reflected on the task.
             self._generate_time_entry_from_session(session)
+            self._recompute_task_actual_hours(session.task_id)
+
+            # Rule 5: If employee marks the task itself as complete, update Task status
+            if mark_task_complete:
+                task = self.db.get(Task, session.task_id)
+                if task and task.status not in ("COMPLETED", "CANCELLED"):
+                    task.status = "COMPLETED"
+                    if not task.actual_end_date:
+                        task.actual_end_date = task_date
+                    if not task.actual_delivery_date:
+                        task.actual_delivery_date = task_date
+                    task.progress = 1.0  # Numeric(5,4): 1.0 = 100%
+                    self.db.flush()
+
             self.db.flush()
             AuditService.log(
                 self.db,
@@ -694,47 +695,89 @@ class WorkSessionService:
                 project_id, exc_info=True,
             )
 
-    def _recompute_task_actual_hours(self, task_id: UUID) -> None:
-        """Use non-REJECTED time entries as the single source of truth, matching TimeEntryService."""
-        total = self.db.scalar(
-            select(func.sum(TimeEntry.hours_spent)).where(
-                TimeEntry.task_id == task_id,
-                TimeEntry.status.not_in(["REJECTED"]),
-            )
-        ) or 0
+    @staticmethod
+    def _elapsed_seconds(start_time: datetime, end_time: datetime) -> float:
+        """Compute non-negative elapsed seconds, normalizing naive timestamps to UTC."""
+        if start_time.tzinfo is None:
+            start_time = start_time.replace(tzinfo=timezone.utc)
+        if end_time.tzinfo is None:
+            end_time = end_time.replace(tzinfo=timezone.utc)
+        return max(0.0, (end_time - start_time).total_seconds())
 
-        task = self.db.get(Task, task_id)
-        if task:
-            task.actual_hours = round(float(total), 2)
-            self.db.flush()
+    def _recompute_task_actual_hours(self, task_id: UUID) -> None:
+        """Delegate to TimeEntryService so task.actual_hours has one source of truth."""
+        from app.services.time_entry_service import TimeEntryService
+        TimeEntryService.compute_task_actual_hours(self.db, task_id)
+
+    def _resolve_session_hours(self, session: TaskWorkSession) -> float:
+        """Convert a completed session's duration to billable hours (>= 0.01h if >= 1s)."""
+        if session.duration_minutes and session.duration_minutes >= 1:
+            return max(0.01, round(session.duration_minutes / 60.0, 2))
+        if session.start_time and session.end_time:
+            elapsed_secs = self._elapsed_seconds(session.start_time, session.end_time)
+            if elapsed_secs >= 1.0:
+                return max(0.01, round(elapsed_secs / 3600.0, 2))
+        return 0.0
 
     def _generate_time_entry_from_session(self, session: TaskWorkSession) -> None:
-        if not session.duration_minutes or session.duration_minutes < 1:
+        hours = self._resolve_session_hours(session)
+        if hours <= 0:
             return
 
-        session_date = session.start_time.date()
-        hours = round(session.duration_minutes / 60.0, 2)
+        session_date = business_date(session.start_time)
+        session_marker = f"Session: {session.id}"
 
-        # Prevent duplicate time entry generation
+        # One TimeEntry per (employee_id, task_id, date) is enforced by
+        # uq_time_entries_employee_task_date — merge hours when an entry exists.
         existing = self.db.scalar(
             select(TimeEntry).where(
                 TimeEntry.employee_id == session.employee_id,
                 TimeEntry.task_id == session.task_id,
                 TimeEntry.date == session_date,
-                TimeEntry.description == f"Session: {session.id}",
             )
         )
         if existing:
+            existing_desc = existing.description or ""
+            if session_marker in existing_desc:
+                return
+            existing.hours_spent = min(
+                24.0, round(float(existing.hours_spent or 0) + hours, 2)
+            )
+            existing.description = (
+                f"{existing_desc} | {session_marker}" if existing_desc else session_marker
+            )
+            if existing.status == "REJECTED":
+                existing.status = "DRAFT"
+                existing.rejection_reason = None
+            self.db.flush()
+
+            AuditService.log(
+                self.db,
+                "time_entry",
+                existing.id,
+                "UPDATE_FROM_SESSION",
+                performed_by=self.current_user_id,
+                new_value={
+                    "session_id": str(session.id),
+                    "added_hours": hours,
+                    "hours_spent": float(existing.hours_spent),
+                },
+            )
             return
 
+        entry_type = (
+            session.session_type
+            if session.session_type in ("REGULAR", "OVERTIME", "CORRECTION")
+            else "REGULAR"
+        )
         entry = TimeEntry(
             employee_id=session.employee_id,
             task_id=session.task_id,
             project_id=session.project_id,
             date=session_date,
             hours_spent=hours,
-            description=f"Session: {session.id}",
-            entry_type="REGULAR",
+            description=session_marker,
+            entry_type=entry_type,
             is_billable=True,
             status="DRAFT",
         )

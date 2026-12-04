@@ -534,20 +534,33 @@ class TimeEntryService:
 
     # ── Internal helpers ───────────────────────────────────────────────────────
 
-    def _recompute_task_actual_hours(self, task_id: UUID) -> None:
-        """Recompute task.actual_hours from SUBMITTED and APPROVED time entries only,
-        then cascade to project metrics. DRAFT and REJECTED entries are excluded."""
-        total = self.db.scalar(
-            select(func.sum(TimeEntry.hours_spent)).where(
+    @staticmethod
+    def compute_task_actual_hours(db: Session, task_id: UUID) -> Task | None:
+        """Recompute task.actual_hours from all non-REJECTED time entries.
+
+        Single source of truth shared by TimeEntryService and WorkSessionService.
+        Counts DRAFT, SUBMITTED, and APPROVED entries (excludes REJECTED) so
+        both logged timesheets and completed work sessions reflect immediately
+        on the task while still deducting rejected entries.
+        """
+        total = db.scalar(
+            select(func.coalesce(func.sum(TimeEntry.hours_spent), 0)).where(
                 TimeEntry.task_id == task_id,
-                TimeEntry.status.in_(["SUBMITTED", "APPROVED"]),  # Exclude DRAFT and REJECTED
+                TimeEntry.status.not_in(["REJECTED"]),
             )
         ) or 0
 
-        task = self.db.get(Task, task_id)
+        task = db.get(Task, task_id)
         if task:
-            task.actual_hours = float(total)
-            self.db.flush()  # Changed from db.commit() - callers own the transaction boundary
+            task.actual_hours = round(float(total), 2)
+            db.flush()
+        return task
+
+    def _recompute_task_actual_hours(self, task_id: UUID) -> None:
+        """Recompute task.actual_hours from non-REJECTED time entries and
+        cascade to project metrics."""
+        task = self.compute_task_actual_hours(self.db, task_id)
+        if task:
             self._trigger_project_recalc(task.project_id)
 
     def _trigger_project_recalc(self, project_id: UUID) -> None:
@@ -685,6 +698,10 @@ class TimeEntryService:
             
         if count > 0:
             try:
+                task_ids = {entry.task_id for entry in entries}
+                for tid in task_ids:
+                    self._recompute_task_actual_hours(tid)
+
                 AuditService.log(
                     self.db, "time_entry", self.current_user_id, "BATCH_SUBMIT_WEEK",
                     performed_by=self.current_user_id,
