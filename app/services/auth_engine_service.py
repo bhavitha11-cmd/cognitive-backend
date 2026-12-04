@@ -119,23 +119,25 @@ class AuthorizationEngine:
 
         if scope == PermissionScope.TEAM.value:
             subordinate_ids = self._get_team_ids(user_id)
+            clauses = []
             if owner_column is not None:
-                return owner_column.in_(subordinate_ids)
+                clauses.append(owner_column.in_(subordinate_ids))
             if creator_column is not None:
-                return creator_column.in_(subordinate_ids)
-            return sa_false()
+                clauses.append(creator_column.in_(subordinate_ids))
+            return or_(*clauses) if clauses else sa_false()
 
         if scope == PermissionScope.DEPARTMENT.value:
             dept_member_ids = self._get_department_member_ids(user_id)
+            clauses = []
             if department_column is not None:
                 user_dept_id = self._get_user_department_id(user_id)
                 if user_dept_id:
-                    return department_column == user_dept_id
+                    clauses.append(department_column == user_dept_id)
             if owner_column is not None:
-                return owner_column.in_(dept_member_ids)
+                clauses.append(owner_column.in_(dept_member_ids))
             if creator_column is not None:
-                return creator_column.in_(dept_member_ids)
-            return sa_false()
+                clauses.append(creator_column.in_(dept_member_ids))
+            return or_(*clauses) if clauses else sa_false()
 
         # Unknown scope — deny by default
         logger.warning(f"Unknown scope '{scope}' for user={user_id}, feature={feature_key}")
@@ -177,13 +179,15 @@ class AuthorizationEngine:
 
         if scope == PermissionScope.TEAM.value:
             subordinate_ids = self._get_team_ids(user_id)
-            target_id = record_owner_id or record_creator_id
-            return target_id in subordinate_ids if target_id else False
+            owner_match = record_owner_id in subordinate_ids if record_owner_id else False
+            creator_match = record_creator_id in subordinate_ids if record_creator_id else False
+            return owner_match or creator_match
 
         if scope == PermissionScope.DEPARTMENT.value:
             dept_member_ids = self._get_department_member_ids(user_id)
-            target_id = record_owner_id or record_creator_id
-            if target_id and target_id in dept_member_ids:
+            owner_match = record_owner_id in dept_member_ids if record_owner_id else False
+            creator_match = record_creator_id in dept_member_ids if record_creator_id else False
+            if owner_match or creator_match:
                 return True
             if record_department_id:
                 user_dept_id = self._get_user_department_id(user_id)
@@ -195,9 +199,15 @@ class AuthorizationEngine:
     # ── Internal Helpers ─────────────────────────────────────────────────────
 
     def _is_super_admin(self, user_id: UUID) -> bool:
-        """Check if the user holds any super-admin role."""
-        role_codes = self.db.scalars(
-            select(Role.role_code)
+        """Check if the user holds any super-admin role and is active."""
+        emp_is_active = self.db.scalar(
+            select(Employee.is_active).where(Employee.id == user_id)
+        )
+        if not emp_is_active:
+            return False
+
+        roles = self.db.scalars(
+            select(Role)
             .join(EmployeeRole, EmployeeRole.role_id == Role.id)
             .where(
                 EmployeeRole.employee_id == user_id,
@@ -205,7 +215,7 @@ class AuthorizationEngine:
                 Role.is_active == True,
             )
         ).all()
-        return any(code in SUPER_ADMIN_CODES for code in role_codes)
+        return any(r.role_code in SUPER_ADMIN_CODES or r.is_super_admin for r in roles)
 
     def _resolve_scope(self, user_id: UUID, feature_key: str, action: str) -> str:
         """Look up the highest-privilege scope for this user × feature × action.
@@ -213,6 +223,12 @@ class AuthorizationEngine:
         A user may hold multiple roles, each with a different scope for the same
         feature. We return the *broadest* scope (highest privilege).
         """
+        emp_is_active = self.db.scalar(
+            select(Employee.is_active).where(Employee.id == user_id)
+        )
+        if not emp_is_active:
+            return PermissionScope.NONE.value
+
         scope_column_map = {
             PermissionAction.VIEW.value: RolePermission.view_scope,
             PermissionAction.CREATE.value: RolePermission.create_scope,
@@ -226,7 +242,7 @@ class AuthorizationEngine:
         if scope_col is None:
             return PermissionScope.NONE.value
 
-        scopes = self.db.scalars(
+        scopes = set(self.db.scalars(
             select(scope_col)
             .join(Feature, Feature.id == RolePermission.feature_id)
             .join(Role, Role.id == RolePermission.role_id)
@@ -237,10 +253,16 @@ class AuthorizationEngine:
                 Role.is_active == True,
                 Feature.feature_key == feature_key,
             )
-        ).all()
+        ).all())
 
         if not scopes:
             return PermissionScope.NONE.value
+
+        # Upgrade multi-role scope combination: OWNED + ADDED -> ADDED_OWNED
+        if (
+            PermissionScope.OWNED.value in scopes and PermissionScope.ADDED.value in scopes
+        ) or PermissionScope.ADDED_OWNED.value in scopes:
+            scopes.add(PermissionScope.ADDED_OWNED.value)
 
         # Return the broadest scope
         priority = [

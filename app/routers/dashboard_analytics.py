@@ -29,7 +29,7 @@ router = APIRouter(
 @router.get(
     "/executive/summary",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_summary(
     from_date: date | None = Query(None),
@@ -54,7 +54,7 @@ def get_executive_summary(
 @router.get(
     "/executive/charts",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_charts(
     from_date: date | None = Query(None),
@@ -79,7 +79,7 @@ def get_executive_charts(
 @router.get(
     "/executive/alerts",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_alerts(
     db: Session = Depends(get_db),
@@ -102,7 +102,7 @@ def get_executive_alerts(
 @router.get(
     "/executive/recent-projects",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_recent_projects(
     db: Session = Depends(get_db),
@@ -136,7 +136,7 @@ def get_executive_recent_projects(
 @router.get(
     "/executive/recent-activities",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_recent_activities(
     db: Session = Depends(get_db),
@@ -161,7 +161,7 @@ def get_executive_recent_activities(
 @router.get(
     "/executive/team-performance",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_team_performance(
     from_date: date | None = Query(None),
@@ -186,7 +186,7 @@ def get_executive_team_performance(
 @router.get(
     "/executive/client-performance",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_client_performance(
     from_date: date | None = Query(None),
@@ -211,7 +211,7 @@ def get_executive_client_performance(
 @router.get(
     "/executive/individual-performance",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_individual_performance(
     department_id: UUID | None = Query(None),
@@ -238,7 +238,7 @@ def get_executive_individual_performance(
 @router.get(
     "/executive/project-list",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_project_list(
     department_id: UUID | None = Query(None),
@@ -265,7 +265,7 @@ def get_executive_project_list(
 @router.get(
     "/executive/task-summary",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Analytics", "view"))]
+    dependencies=[Depends(require_any_permission(("Analytics", "view"), ("Dashboard", "view"), ("private_dashboard", "view"), ("advanced_dashboard", "view"), ("executive_dashboard", "view")))]
 )
 def get_executive_task_summary(
     department_id: UUID | None = Query(None),
@@ -372,7 +372,7 @@ def get_project_charts(
 @router.get(
     "/team-leader/summary",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Dashboard", "view"))],
+    dependencies=[Depends(require_any_permission(("Dashboard", "view"), ("Analytics", "view"), ("team_leader_dashboard", "view"), ("my_dashboard", "view"), ("private_dashboard", "view")))],
 )
 def get_team_lead_summary(
     db: Session = Depends(get_db),
@@ -395,7 +395,7 @@ def get_team_lead_summary(
 @router.get(
     "/team-leader/charts",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Dashboard", "view"))],
+    dependencies=[Depends(require_any_permission(("Dashboard", "view"), ("Analytics", "view"), ("team_leader_dashboard", "view"), ("my_dashboard", "view"), ("private_dashboard", "view")))],
 )
 def get_team_lead_charts(
     db: Session = Depends(get_db),
@@ -418,7 +418,7 @@ def get_team_lead_charts(
 @router.get(
     "/team-leader/attendance",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Dashboard", "view"))],
+    dependencies=[Depends(require_any_permission(("Dashboard", "view"), ("Analytics", "view"), ("team_leader_dashboard", "view"), ("my_dashboard", "view"), ("private_dashboard", "view")))],
 )
 def get_team_lead_attendance(
     db: Session = Depends(get_db),
@@ -438,7 +438,7 @@ def get_team_lead_attendance(
 @router.get(
     "/employee/summary",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Dashboard", "view"))],
+    dependencies=[Depends(require_any_permission(("Dashboard", "view"), ("Analytics", "view"), ("team_leader_dashboard", "view"), ("my_dashboard", "view"), ("private_dashboard", "view")))],
 )
 def get_employee_summary(
     db: Session = Depends(get_db),
@@ -463,7 +463,7 @@ def get_employee_summary(
 @router.get(
     "/employee/charts",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("Dashboard", "view"))],
+    dependencies=[Depends(require_any_permission(("Dashboard", "view"), ("Analytics", "view"), ("team_leader_dashboard", "view"), ("my_dashboard", "view"), ("private_dashboard", "view")))],
 )
 def get_employee_charts(
     db: Session = Depends(get_db),
@@ -490,7 +490,7 @@ def get_employee_charts(
 @router.get(
     "/performance/rankings",
     response_model=APIResponse,
-    dependencies=[Depends(require_permission("HR", "view"))]
+    dependencies=[Depends(require_any_permission(("HR", "view"), ("employee_performance", "view"), ("Dashboard", "view"), ("Analytics", "view")))]
 )
 def get_performance_rankings(
     department_id: UUID | None = Query(None),
@@ -516,7 +516,7 @@ def get_performance_rankings(
 
 @router.get(
     "/performance/export",
-    dependencies=[Depends(require_permission("HR", "view"))]
+    dependencies=[Depends(require_any_permission(("HR", "view"), ("employee_performance", "view"), ("Dashboard", "view"), ("Analytics", "view")))]
 )
 def export_performance_rankings(
     department_id: UUID | None = Query(None),

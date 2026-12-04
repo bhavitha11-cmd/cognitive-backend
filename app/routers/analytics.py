@@ -5,15 +5,27 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, require_permission, require_any_permission
 from app.core.rbac import UserContext, require_data_access
 from app.schemas.common import APIResponse
 from app.services.analytics_service import AnalyticsService
 
+DASHBOARD_PERMISSIONS = (
+    ("Analytics", "view"),
+    ("Dashboard", "view"),
+    ("private_dashboard", "view"),
+    ("advanced_dashboard", "view"),
+    ("executive_dashboard", "view"),
+    ("team_leader_dashboard", "view"),
+    ("my_dashboard", "view"),
+    ("employee_performance", "view"),
+    ("employee_load_chart", "view"),
+)
+
 router = APIRouter(
     prefix="/analytics",
     tags=["Analytics"],
-    dependencies=[Depends(get_current_user), Depends(require_permission("Analytics", "view"))],
+    dependencies=[Depends(get_current_user), Depends(require_any_permission(*DASHBOARD_PERMISSIONS))],
 )
 
 

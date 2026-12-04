@@ -16,7 +16,7 @@ from app.schemas.role import (
 )
 from app.schemas.common import APIResponse
 from app.services.role_service import RoleService
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, require_permission, require_any_permission
 from app.core.permission_scope import PermissionScope
 
 router = APIRouter(
@@ -31,7 +31,7 @@ def _get_service(db: Session = Depends(get_db)) -> RoleService:
 
 
 @router.get("", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "view"))])
+            dependencies=[Depends(require_any_permission(("roles", "view"), ("HR", "view"), ("Settings", "view")))])
 def get_roles(
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
@@ -53,7 +53,7 @@ def get_roles(
 
 
 @router.post("", response_model=APIResponse, status_code=status.HTTP_201_CREATED,
-             dependencies=[Depends(require_permission("Settings", "create"))])
+             dependencies=[Depends(require_any_permission(("roles", "create"), ("HR", "create"), ("Settings", "create")))])
 def create_role(role_in: RoleCreate, service: RoleService = Depends(_get_service)):
     try:
         role = service.create(role_in)
@@ -67,7 +67,7 @@ def create_role(role_in: RoleCreate, service: RoleService = Depends(_get_service
 
 
 @router.put("/{id}", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "edit"))])
+            dependencies=[Depends(require_any_permission(("roles", "edit"), ("HR", "edit"), ("Settings", "edit")))])
 def update_role(id: uuid.UUID, role_in: RoleUpdate, service: RoleService = Depends(_get_service)):
     try:
         role = service.update(id, role_in)
@@ -82,7 +82,7 @@ def update_role(id: uuid.UUID, role_in: RoleUpdate, service: RoleService = Depen
 
 
 @router.delete("/{id}", response_model=APIResponse,
-               dependencies=[Depends(require_permission("Settings", "activate"))])
+               dependencies=[Depends(require_any_permission(("roles", "activate"), ("HR", "activate"), ("Settings", "activate")))])
 def delete_role(id: uuid.UUID, service: RoleService = Depends(_get_service)):
     try:
         service.delete(id)
@@ -95,7 +95,7 @@ def delete_role(id: uuid.UUID, service: RoleService = Depends(_get_service)):
 # ── Legacy Permissions Endpoints (backward compat) ────────────────────────────
 
 @router.get("/{id}/permissions", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "view"))])
+            dependencies=[Depends(require_any_permission(("roles", "view"), ("HR", "view"), ("Settings", "view")))])
 def get_role_permissions(id: uuid.UUID, db: Session = Depends(get_db)):
     role = db.get(Role, id)
     if not role:
@@ -113,7 +113,7 @@ def get_role_permissions(id: uuid.UUID, db: Session = Depends(get_db)):
 # ── New Scope-Based Permission Endpoints ──────────────────────────────────────
 
 @router.get("/{id}/feature-permissions", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "view"))])
+            dependencies=[Depends(require_any_permission(("roles", "view"), ("HR", "view"), ("Settings", "view")))])
 def get_role_feature_permissions(id: uuid.UUID, db: Session = Depends(get_db)):
     """Get scope-based permissions for a role, grouped by module > feature."""
     role = db.get(Role, id)
@@ -158,7 +158,7 @@ def get_role_feature_permissions(id: uuid.UUID, db: Session = Depends(get_db)):
 
 
 @router.put("/{id}/feature-permissions", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "edit"))])
+            dependencies=[Depends(require_any_permission(("roles", "edit"), ("HR", "edit"), ("Settings", "edit")))])
 def set_role_feature_permissions(
     id: uuid.UUID,
     body: FeaturePermissionBulkUpdate,
@@ -263,7 +263,7 @@ def set_role_feature_permissions(
 
 
 @router.post("/{id}/clone-permissions", response_model=APIResponse,
-             dependencies=[Depends(require_permission("Settings", "edit"))])
+             dependencies=[Depends(require_any_permission(("roles", "create"), ("HR", "create"), ("Settings", "create")))])
 def clone_permissions(
     id: uuid.UUID,
     body: ClonePermissionsRequest,
@@ -278,6 +278,11 @@ def clone_permissions(
     source_role = db.get(Role, body.source_role_id)
     if not source_role:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source role not found")
+
+    try:
+        actor_uuid = uuid.UUID(current_user_id)
+    except (ValueError, TypeError, AttributeError):
+        actor_uuid = None
 
     # Delete existing feature permissions for target role
     existing_perms = db.scalars(
@@ -303,6 +308,22 @@ def clone_permissions(
             update_scope=sp.update_scope,
             delete_scope=sp.delete_scope,
         ))
+        if actor_uuid:
+            for action, new_scope in [
+                ("view", sp.view_scope),
+                ("create", sp.create_scope),
+                ("update", sp.update_scope),
+                ("delete", sp.delete_scope),
+            ]:
+                if new_scope != PermissionScope.NONE.value:
+                    db.add(RolePermissionAudit(
+                        role_id=id,
+                        feature_id=sp.feature_id,
+                        action=action,
+                        old_scope=PermissionScope.NONE.value,
+                        new_scope=new_scope,
+                        changed_by=actor_uuid,
+                    ))
 
     db.commit()
     return APIResponse(
@@ -314,7 +335,7 @@ def clone_permissions(
 # ── Legacy set permissions (kept for backward compatibility) ──────────────────
 
 @router.put("/{id}/permissions", response_model=APIResponse,
-            dependencies=[Depends(require_permission("Settings", "edit"))])
+            dependencies=[Depends(require_any_permission(("roles", "edit"), ("HR", "edit"), ("Settings", "edit")))])
 def set_role_permissions(
     id: uuid.UUID,
     body: RolePermissionList,
