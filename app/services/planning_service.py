@@ -3,8 +3,8 @@ from collections import deque
 from datetime import date, timedelta, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.employee_schedule import EmployeeSchedule
 from app.models.task_dependency import TaskDependency
@@ -324,73 +324,128 @@ class PlanningService:
 
     # ── Employee Load Chart ────────────────────────────────────────────────
 
-    def get_employee_load_chart(
+    def _load_calendar_rules_safe(
+        self, start: date, end: date
+    ) -> tuple[float, set[str], set[str], dict[str, list[int]], set[date]]:
+        try:
+            return WorkingDayEngine.get_calendar_rules(start, end, self.db)
+        except (RuntimeError, ValueError):
+            holidays = WorkingDayEngine.get_holidays_in_range(start, end, self.db)
+            return 8.0, {"MON", "TUE", "WED", "THU", "FRI"}, {"SAT", "SUN"}, {}, holidays
+
+    def get_employee_load_chart_payload(
         self,
         requesting_employee_id: uuid.UUID,
         from_date: date,
         to_date: date,
         department_id: uuid.UUID | None = None,
         team_id: uuid.UUID | None = None,
-    ) -> list[dict]:
+    ) -> dict:
         """
-        Returns a hierarchical list of employees with their active task assignments
-        formatted for a Gantt load chart. Respects reporting hierarchy visibility.
+        Returns hierarchical employee load data with day-by-day capacity,
+        task schedules, and calendar off-days for Day/Week/Month views.
         """
         from app.models.employee import Employee
-        from app.models.task import Task
+        from app.models.leave_request import LeaveRequest
         from app.models.project import Project
+        from app.models.task import Task
         from app.services.organization_hierarchy_service import OrganizationHierarchyService
 
-        # Resolve visible employee IDs based on hierarchy
         hier_svc = OrganizationHierarchyService(self.db)
         visible_ids = hier_svc.get_visible_employee_ids(requesting_employee_id)
 
-        # Load visible employees with their details
         emp_query = (
             select(Employee)
+            .options(
+                selectinload(Employee.designation),
+                selectinload(Employee.department),
+            )
             .where(Employee.id.in_(visible_ids))
             .where(Employee.is_active == True)
         )
         if department_id:
             emp_query = emp_query.where(Employee.department_id == department_id)
 
-        employees = self.db.scalars(emp_query).all()
+        employees = list(self.db.scalars(emp_query).all())
 
         if team_id:
             from app.models.team_member import TeamMember
-            team_emp_ids = set(
+            team_emp_ids = {
                 row[0]
                 for row in self.db.execute(
-                    select(TeamMember.employee_id).where(TeamMember.team_id == team_id)
+                    select(TeamMember.employee_id).where(
+                        TeamMember.team_id == team_id,
+                        TeamMember.left_at.is_(None),
+                    )
                 ).all()
-            )
+            }
             employees = [e for e in employees if e.id in team_emp_ids]
 
         emp_ids = [e.id for e in employees]
-        if not emp_ids:
-            return []
 
-        # Load all active assignments overlapping the date range
+        # Pre-load calendar rules for the window
+        daily_capacity, working_days, weekend_days, off_rules, base_holidays = (
+            self._load_calendar_rules_safe(from_date, to_date)
+        )
+
+        off_days_in_window: set[date] = set()
+        working_days_in_window = 0
+        cur_d = from_date
+        while cur_d <= to_date:
+            if WorkingDayEngine.is_off_day_with_rules(
+                cur_d, working_days, weekend_days, off_rules, base_holidays
+            ):
+                off_days_in_window.add(cur_d)
+            else:
+                working_days_in_window += 1
+            cur_d += timedelta(days=1)
+
+        if not emp_ids:
+            return {
+                "rows": [],
+                "from_date": from_date.isoformat(),
+                "to_date": to_date.isoformat(),
+                "daily_capacity_hours": daily_capacity,
+                "off_days": sorted(d.isoformat() for d in off_days_in_window),
+            }
+
+        # Load active assignments overlapping [from_date, to_date] or undated active tasks
+        effective_start = func.coalesce(
+            TaskAssignment.planned_start_date,
+            Task.planned_start_date,
+            Task.scheduled_start_date,
+        )
+        effective_end = func.coalesce(
+            TaskAssignment.planned_end_date,
+            Task.planned_end_date,
+            Task.scheduled_end_date,
+        )
+
         assignments = self.db.execute(
             select(TaskAssignment, Task, Project)
             .join(Task, Task.id == TaskAssignment.task_id)
             .join(Project, Project.id == Task.project_id)
+            .options(selectinload(Project.parent_project))
             .where(TaskAssignment.employee_id.in_(emp_ids))
             .where(Task.is_active == True)
+            .where(Project.is_active == True)
             .where(TaskAssignment.status != "CANCELLED")
             .where(
-                (TaskAssignment.planned_end_date >= from_date) |
-                (Task.planned_end_date >= from_date) |
-                (Task.scheduled_end_date >= from_date)
+                or_(
+                    effective_end.is_(None),
+                    and_(
+                        effective_end >= from_date,
+                        or_(effective_start.is_(None), effective_start <= to_date),
+                    ),
+                )
             )
         ).all()
 
-        # Group assignments by employee id
-        emp_assignments: dict[uuid.UUID, list[dict]] = {e.id: [] for e in employees}
+        # Determine wider holiday range covering all assignment spans for accurate daily_hours
+        min_span_start = from_date
+        max_span_end = to_date
+        parsed_assignments: list[tuple[TaskAssignment, Task, Project, date | None, date | None]] = []
         for assignment, task, project in assignments:
-            emp_id = assignment.employee_id
-            if emp_id not in emp_assignments:
-                continue
             start = (
                 assignment.planned_start_date
                 or task.planned_start_date
@@ -401,51 +456,177 @@ class PlanningService:
                 or task.planned_end_date
                 or task.scheduled_end_date
             )
+            if start and end and end < start:
+                start, end = end, start
+            if start and start < min_span_start:
+                min_span_start = start
+            if end and end > max_span_end:
+                max_span_end = end
+            parsed_assignments.append((assignment, task, project, start, end))
+
+        span_holidays = (
+            WorkingDayEngine.get_holidays_in_range(min_span_start, max_span_end, self.db)
+            if (min_span_start < from_date or max_span_end > to_date)
+            else base_holidays
+        )
+
+        # Load approved leaves in [from_date, to_date]
+        leave_rows = self.db.scalars(
+            select(LeaveRequest).where(
+                LeaveRequest.employee_id.in_(emp_ids),
+                LeaveRequest.status == "APPROVED",
+                LeaveRequest.from_date <= to_date,
+                LeaveRequest.to_date >= from_date,
+            )
+        ).all()
+
+        emp_leave_hours: dict[uuid.UUID, dict[date, float]] = {e.id: {} for e in employees}
+        for lr in leave_rows:
+            d = max(lr.from_date, from_date)
+            d_end = min(lr.to_date, to_date)
+            hrs = daily_capacity * 0.5 if lr.is_half_day else daily_capacity
+            while d <= d_end:
+                if d not in off_days_in_window:
+                    prev = emp_leave_hours[lr.employee_id].get(d, 0.0)
+                    emp_leave_hours[lr.employee_id][d] = min(daily_capacity, prev + hrs)
+                d += timedelta(days=1)
+
+        # Group assignments & distribute hours day-by-day
+        emp_assignments: dict[uuid.UUID, list[dict]] = {e.id: [] for e in employees}
+        emp_daily_hours: dict[uuid.UUID, dict[date, float]] = {e.id: {} for e in employees}
+        emp_daily_tasks: dict[uuid.UUID, dict[date, set[str]]] = {e.id: {} for e in employees}
+
+        for assignment, task, project, start, end in parsed_assignments:
+            emp_id = assignment.employee_id
+            if emp_id not in emp_assignments:
+                continue
+
+            assigned_hrs = float(assignment.assigned_hours or 0.0)
+            is_active_task = task.status not in ("COMPLETED", "CANCELLED")
+            daily_hrs = 0.0
+            working_day_count = 0
+
+            if start and end:
+                task_work_days: list[date] = []
+                d = start
+                while d <= end:
+                    if not WorkingDayEngine.is_off_day_with_rules(
+                        d, working_days, weekend_days, off_rules, span_holidays
+                    ):
+                        task_work_days.append(d)
+                    d += timedelta(days=1)
+
+                if task_work_days:
+                    working_day_count = len(task_work_days)
+                    daily_hrs = assigned_hrs / working_day_count
+                    if is_active_task:
+                        for wd in task_work_days:
+                            if from_date <= wd <= to_date:
+                                emp_daily_hours[emp_id][wd] = (
+                                    emp_daily_hours[emp_id].get(wd, 0.0) + daily_hrs
+                                )
+                                emp_daily_tasks[emp_id].setdefault(wd, set()).add(str(task.id))
+                else:
+                    # Task spans only off-days/weekends; distribute across calendar days
+                    cal_days = max(1, (end - start).days + 1)
+                    working_day_count = cal_days
+                    daily_hrs = assigned_hrs / cal_days
+                    if is_active_task:
+                        d = max(start, from_date)
+                        d_end = min(end, to_date)
+                        while d <= d_end:
+                            emp_daily_hours[emp_id][d] = (
+                                emp_daily_hours[emp_id].get(d, 0.0) + daily_hrs
+                            )
+                            emp_daily_tasks[emp_id].setdefault(d, set()).add(str(task.id))
+                            d += timedelta(days=1)
+
             emp_assignments[emp_id].append({
                 "task_id": str(task.id),
                 "task_code": task.task_code,
                 "task_title": task.title,
                 "project_id": str(project.id),
                 "project_name": project.name,
+                "part_number": project.project_code,
+                "part_name": project.part_name or project.name,
+                "parent_project_name": project.parent_project.name if project.parent_project else None,
                 "status": task.status,
                 "priority": task.priority,
-                "progress": float(task.progress),
-                "assigned_hours": float(assignment.assigned_hours),
-                "estimated_hours": float(task.estimated_hours),
-                "actual_hours": float(task.actual_hours),
+                "progress": float(task.progress or 0.0),
+                "assigned_hours": round(assigned_hrs, 2),
+                "estimated_hours": round(float(task.estimated_hours or 0.0), 2),
+                "actual_hours": round(float(task.actual_hours or 0.0), 2),
+                "daily_hours": round(daily_hrs, 2),
+                "working_days": working_day_count,
                 "start_date": start.isoformat() if start else None,
                 "end_date": end.isoformat() if end else None,
             })
 
-        # Build result rows
+        hier_svc._ensure_cache()
         emp_map = {e.id: e for e in employees}
         rows = []
+        base_period_capacity = working_days_in_window * daily_capacity
+
         for emp_id in emp_ids:
             emp = emp_map.get(emp_id)
             if not emp:
                 continue
+
             tasks_list = emp_assignments.get(emp_id, [])
-            # "loaded until" = max end_date across active assignments
-            end_dates = [
-                t["end_date"] for t in tasks_list
-                if t["end_date"] and t["status"] not in ("COMPLETED", "CANCELLED")
-            ]
+            tasks_list.sort(
+                key=lambda t: (
+                    t["status"] in ("COMPLETED", "CANCELLED"),
+                    t["start_date"] or "9999-12-31",
+                    t["task_code"],
+                )
+            )
+
+            active_tasks = [t for t in tasks_list if t["status"] not in ("COMPLETED", "CANCELLED")]
+            end_dates = [t["end_date"] for t in active_tasks if t["end_date"]]
             loaded_until = max(end_dates) if end_dates else None
 
-            # Compute load_status based on task count and hours
-            active_tasks = [t for t in tasks_list if t["status"] not in ("COMPLETED", "CANCELLED")]
             total_assigned = sum(t["assigned_hours"] for t in active_tasks)
-            if total_assigned == 0:
+            daily_map = emp_daily_hours.get(emp_id, {})
+            daily_task_map = emp_daily_tasks.get(emp_id, {})
+            leave_map = emp_leave_hours.get(emp_id, {})
+
+            total_leave_hrs = sum(leave_map.values())
+            period_capacity = max(0.0, base_period_capacity - total_leave_hrs)
+            period_assigned = sum(daily_map.values())
+            utilization_pct = (
+                round((period_assigned / period_capacity) * 100.0, 1)
+                if period_capacity > 0
+                else (100.0 if period_assigned > 0 else 0.0)
+            )
+
+            peak_daily_hours = max(daily_map.values()) if daily_map else 0.0
+            has_overloaded_day = any(
+                hrs > max(0.0, daily_capacity - leave_map.get(dt, 0.0)) + 0.25
+                for dt, hrs in daily_map.items()
+            )
+
+            if len(active_tasks) == 0 and period_assigned == 0:
                 load_status = "AVAILABLE"
-            elif total_assigned > 48:
+            elif has_overloaded_day or utilization_pct > 100.0:
                 load_status = "OVERLOADED"
-            elif total_assigned >= 32:
+            elif utilization_pct >= 60.0 or peak_daily_hours >= daily_capacity * 0.75:
                 load_status = "OPTIMAL"
             else:
                 load_status = "UNDERLOADED"
 
-            # Hierarchy info
-            parent_id = hier_svc._ensure_cache() or None
+            all_dates = set(daily_map.keys()) | set(daily_task_map.keys())
+            daily_loads = {
+                dt.isoformat(): {
+                    "hours": round(daily_map.get(dt, 0.0), 2),
+                    "task_count": len(daily_task_map.get(dt, set())),
+                }
+                for dt in sorted(all_dates)
+            }
+            leave_dates = {
+                dt.isoformat(): round(hrs, 2)
+                for dt, hrs in sorted(leave_map.items())
+            }
+
             mgr_id = hier_svc.cache.get_parent(emp_id)
 
             rows.append({
@@ -460,8 +641,37 @@ class PlanningService:
                 "loaded_until": loaded_until,
                 "load_status": load_status,
                 "total_assigned_hours": round(total_assigned, 2),
+                "period_assigned_hours": round(period_assigned, 2),
+                "period_capacity_hours": round(period_capacity, 2),
+                "daily_capacity_hours": round(daily_capacity, 2),
+                "utilization_pct": utilization_pct,
+                "peak_daily_hours": round(peak_daily_hours, 2),
                 "active_task_count": len(active_tasks),
+                "daily_loads": daily_loads,
+                "leave_dates": leave_dates,
                 "tasks": tasks_list,
             })
 
-        return rows
+        return {
+            "rows": rows,
+            "from_date": from_date.isoformat(),
+            "to_date": to_date.isoformat(),
+            "daily_capacity_hours": round(daily_capacity, 2),
+            "off_days": sorted(d.isoformat() for d in off_days_in_window),
+        }
+
+    def get_employee_load_chart(
+        self,
+        requesting_employee_id: uuid.UUID,
+        from_date: date,
+        to_date: date,
+        department_id: uuid.UUID | None = None,
+        team_id: uuid.UUID | None = None,
+    ) -> list[dict]:
+        return self.get_employee_load_chart_payload(
+            requesting_employee_id=requesting_employee_id,
+            from_date=from_date,
+            to_date=to_date,
+            department_id=department_id,
+            team_id=team_id,
+        )["rows"]

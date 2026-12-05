@@ -582,7 +582,7 @@ def get_employee_load_chart(
 
     from app.services.planning_service import PlanningService
     svc = PlanningService(db, current_user_id=user_ctx.employee_id)
-    rows = svc.get_employee_load_chart(
+    payload = svc.get_employee_load_chart_payload(
         requesting_employee_id=user_ctx.employee_id,
         from_date=from_date,
         to_date=to_date,
@@ -592,9 +592,5 @@ def get_employee_load_chart(
     return APIResponse(
         success=True,
         message="Employee load chart retrieved",
-        data={
-            "rows": rows,
-            "from_date": from_date.isoformat(),
-            "to_date": to_date.isoformat(),
-        },
+        data=payload,
     )
