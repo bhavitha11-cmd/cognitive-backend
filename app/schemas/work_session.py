@@ -51,6 +51,7 @@ class WorkSessionRead(BaseModel):
     start_time: datetime
     end_time: datetime | None = None
     duration_minutes: int
+    duration_seconds: int = 0
     status: str
     started_by: uuid.UUID | None = None
     ended_by: uuid.UUID | None = None
@@ -69,6 +70,7 @@ class ActiveSessionResponse(BaseModel):
     session_type: str
     start_time: datetime
     elapsed_minutes: int
+    elapsed_seconds: int = 0
     pause_reason: str | None = None
 
 

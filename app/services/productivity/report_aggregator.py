@@ -5,6 +5,7 @@ import uuid
 from sqlalchemy import select, and_
 from sqlalchemy.orm import Session
 
+from app.core.org_time import business_date
 from app.models.attendance import Attendance
 from app.models.employee_break import EmployeeBreak
 from app.models.task_work_session import TaskWorkSession
@@ -126,16 +127,12 @@ class ReportAggregator:
 
         sessions_by_emp_date = defaultdict(list)
         for s in sessions:
-            s_start = s.start_time
-            s_end = s.end_time
-            s_date = s_start.date()
-            if s.status == "RUNNING" and not s_end:
-                s_end = now_utc
-            elif not s_end:
-                s_end = s_start + timedelta(minutes=(s.duration_minutes or 0))
-            sessions_by_emp_date[(s.employee_id, s_date)].append((s_start, s_end))
+            s_date = business_date(s.start_time)
+            for seg_start, seg_end in KPICalculator.extract_session_intervals(s, now_utc):
+                sessions_by_emp_date[(s.employee_id, s_date)].append((seg_start, seg_end))
 
         # Calculate raw metrics consistently
+        today_org = business_date(now_utc)
         for att in attendances:
             cin = att.clock_in
             cout = att.clock_out
@@ -143,7 +140,7 @@ class ReportAggregator:
                 if cout:
                     dur = int((cout - cin).total_seconds())
                 else:
-                    if att.date == now_utc.date():
+                    if att.date == today_org:
                         dur = int((now_utc - cin).total_seconds())
                     else:
                         dur = 0

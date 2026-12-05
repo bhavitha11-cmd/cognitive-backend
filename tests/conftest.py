@@ -173,6 +173,8 @@ def _auto_populate_model_defaults(obj):
         obj.updated_at = datetime.now(timezone.utc)
     if getattr(obj, 'duration_minutes', None) is None:
         obj.duration_minutes = 0
+    if hasattr(obj, 'duration_seconds') and getattr(obj, 'duration_seconds', None) is None:
+        obj.duration_seconds = 0
     if getattr(obj, 'hours_spent', None) is None:
         obj.hours_spent = 0.0
 
@@ -209,6 +211,8 @@ def make_mock_task_work_session(
     start_time: datetime | None = None,
     end_time: datetime | None = None,
     duration_minutes: int = 0,
+    duration_seconds: int | None = None,
+    active_segments: list[dict[str, str | None]] | None = None,
     status: str = "RUNNING",
     started_by: UUID | None = None,
     ended_by: UUID | None = None,
@@ -224,8 +228,13 @@ def make_mock_task_work_session(
     session.project_id = project_id
     session.session_type = session_type
     session.start_time = start_time or now
+    session.active_started_at = (start_time or now) if status == "RUNNING" else None
     session.end_time = end_time
     session.duration_minutes = duration_minutes
+    session.duration_seconds = (
+        duration_seconds if duration_seconds is not None else duration_minutes * 60
+    )
+    session.active_segments = active_segments
     session.status = status
     session.started_by = started_by or employee_id
     session.ended_by = ended_by
@@ -243,6 +252,7 @@ def make_mock_task_work_session(
         "start_time": (start_time or now).isoformat(),
         "end_time": end_time.isoformat() if end_time else None,
         "duration_minutes": duration_minutes,
+        "duration_seconds": session.duration_seconds,
         "status": status,
         "started_by": started_by,
         "ended_by": ended_by,

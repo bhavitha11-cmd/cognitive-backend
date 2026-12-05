@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.org_time import business_date
+from app.core.org_time import business_date, get_org_today_range
 from app.models.attendance import Attendance
 from app.models.employee import Employee
 from app.models.project import Project
@@ -95,8 +95,7 @@ class WorkSessionService:
             for existing_active in running_sessions:
                 existing_active.end_time = now
                 existing_active.status = "PAUSED"
-                diff = (now - existing_active.start_time).total_seconds() / 60.0
-                existing_active.duration_minutes += int(diff)
+                self._add_active_duration(existing_active, now)
                 existing_active.pause_reason = (
                     f"Auto-paused: new session started for task {task_id}"
                 )
@@ -153,6 +152,10 @@ class WorkSessionService:
             project_id=project_id,
             session_type=session_type,
             start_time=now,
+            active_started_at=now,
+            duration_minutes=0,
+            duration_seconds=0,
+            active_segments=[{"start": now.isoformat(), "end": None}],
             status="RUNNING",
             started_by=self.current_user_id,
         )
@@ -217,8 +220,7 @@ class WorkSessionService:
         now = datetime.now(timezone.utc)
         session.end_time = now
         session.status = "PAUSED"
-        diff = (now - session.start_time).total_seconds() / 60.0
-        session.duration_minutes += int(diff)
+        self._add_active_duration(session, now)
         session.pause_reason = reason or session.pause_reason
 
         try:
@@ -270,10 +272,11 @@ class WorkSessionService:
             )
 
         now = datetime.now(timezone.utc)
-        # DO NOT overwrite session.start_time — it must remain the original start time
+        session.active_started_at = now
         session.end_time = None
         session.status = "RUNNING"
         session.pause_reason = None
+        self.open_active_segment(session, now)
 
         try:
             self.db.flush()
@@ -309,8 +312,7 @@ class WorkSessionService:
 
         now = datetime.now(timezone.utc)
         if session.status == "RUNNING":
-            elapsed_secs = self._elapsed_seconds(session.start_time, now)
-            session.duration_minutes += int(elapsed_secs // 60)
+            self._add_active_duration(session, now)
 
         session.end_time = now
         session.status = "COMPLETED"
@@ -377,8 +379,7 @@ class WorkSessionService:
 
         now = datetime.now(timezone.utc)
         if session.status == "RUNNING":
-            diff = (now - session.start_time).total_seconds() / 60.0
-            session.duration_minutes += int(diff)
+            self._add_active_duration(session, now)
 
         session.end_time = now
         session.status = "CANCELLED"
@@ -416,9 +417,7 @@ class WorkSessionService:
             return None
 
         now = datetime.now(timezone.utc)
-        elapsed = int(
-            (now - session.start_time).total_seconds() / 60.0
-        )
+        elapsed_secs = self._total_elapsed_seconds(session, now)
 
         return ActiveSessionResponse(
             id=session.id,
@@ -426,7 +425,8 @@ class WorkSessionService:
             project_id=session.project_id,
             session_type=session.session_type,
             start_time=session.start_time,
-            elapsed_minutes=elapsed,
+            elapsed_minutes=elapsed_secs // 60,
+            elapsed_seconds=elapsed_secs,
             pause_reason=session.pause_reason,
         )
 
@@ -460,16 +460,15 @@ class WorkSessionService:
             TaskWorkSession.employee_id == self.current_user_id
         )
 
-        # Apply filters
+        # Apply filters using org timezone boundaries so 00:00-05:30 local time matches the org day
         if date_from:
-            base_q = base_q.where(TaskWorkSession.start_time >= date_from)
-            count_q = count_q.where(TaskWorkSession.start_time >= date_from)
+            start_utc, _ = get_org_today_range(date_from)
+            base_q = base_q.where(TaskWorkSession.start_time >= start_utc)
+            count_q = count_q.where(TaskWorkSession.start_time >= start_utc)
         if date_to:
-            end_of_day = datetime.combine(
-                date_to, datetime.max.time(), tzinfo=timezone.utc
-            )
-            base_q = base_q.where(TaskWorkSession.start_time <= end_of_day)
-            count_q = count_q.where(TaskWorkSession.start_time <= end_of_day)
+            _, end_utc = get_org_today_range(date_to)
+            base_q = base_q.where(TaskWorkSession.start_time <= end_utc)
+            count_q = count_q.where(TaskWorkSession.start_time <= end_utc)
         if status:
             base_q = base_q.where(TaskWorkSession.status == status)
             count_q = count_q.where(TaskWorkSession.status == status)
@@ -494,10 +493,9 @@ class WorkSessionService:
             raise ValueError("Current user is not set")
 
         emp_id = employee_id or self.current_user_id
-        the_date = summary_date or datetime.now(timezone.utc).date()
+        the_date = summary_date or business_date()
 
-        start_of_day = datetime.combine(the_date, datetime.min.time(), tzinfo=timezone.utc)
-        end_of_day = datetime.combine(the_date, datetime.max.time(), tzinfo=timezone.utc)
+        start_of_day, end_of_day = get_org_today_range(the_date)
 
         sessions = self.db.scalars(
             select(TaskWorkSession).where(
@@ -507,21 +505,14 @@ class WorkSessionService:
             )
         ).all()
 
-        total_session_minutes = sum(
-            s.duration_minutes for s in sessions
-            if s.status in ("COMPLETED", "CANCELLED", "ABANDONED")
-        )
-
-        # Count currently running/paused duration as of now
+        total_session_seconds = 0
         now = datetime.now(timezone.utc)
         for s in sessions:
             if s.status == "RUNNING":
-                running_diff = int((now - s.start_time).total_seconds() / 60.0)
-                total_session_minutes += running_diff
-            elif s.status == "PAUSED" and s.end_time:
-                # PAUSED sessions: count time up to when they were paused (end_time is set on pause)
-                paused_diff = int((s.end_time - s.start_time).total_seconds() / 60.0)
-                total_session_minutes += paused_diff
+                total_session_seconds += self._total_elapsed_seconds(s, now)
+            elif s.status in ("PAUSED", "COMPLETED", "CANCELLED", "ABANDONED"):
+                total_session_seconds += self._get_accumulated_seconds(s)
+        total_session_minutes = total_session_seconds // 60
 
         # Get breaks for this employee on this date
         from app.models.employee_break import EmployeeBreak
@@ -569,14 +560,13 @@ class WorkSessionService:
             base_q = base_q.where(TaskWorkSession.project_id == project_id)
             count_q = count_q.where(TaskWorkSession.project_id == project_id)
         if date_from:
-            base_q = base_q.where(TaskWorkSession.start_time >= date_from)
-            count_q = count_q.where(TaskWorkSession.start_time >= date_from)
+            start_utc, _ = get_org_today_range(date_from)
+            base_q = base_q.where(TaskWorkSession.start_time >= start_utc)
+            count_q = count_q.where(TaskWorkSession.start_time >= start_utc)
         if date_to:
-            end_of_day = datetime.combine(
-                date_to, datetime.max.time(), tzinfo=timezone.utc
-            )
-            base_q = base_q.where(TaskWorkSession.start_time <= end_of_day)
-            count_q = count_q.where(TaskWorkSession.start_time <= end_of_day)
+            _, end_utc = get_org_today_range(date_to)
+            base_q = base_q.where(TaskWorkSession.start_time <= end_utc)
+            count_q = count_q.where(TaskWorkSession.start_time <= end_utc)
         if status:
             base_q = base_q.where(TaskWorkSession.status == status)
             count_q = count_q.where(TaskWorkSession.status == status)
@@ -607,7 +597,7 @@ class WorkSessionService:
         now = datetime.now(timezone.utc)
         results = []
         for s in sessions:
-            elapsed = int((now - s.start_time).total_seconds() / 60.0)
+            elapsed_secs = self._total_elapsed_seconds(s, now)
             results.append(
                 ActiveSessionResponse(
                     id=s.id,
@@ -615,7 +605,8 @@ class WorkSessionService:
                     project_id=s.project_id,
                     session_type=s.session_type,
                     start_time=s.start_time,
-                    elapsed_minutes=elapsed,
+                    elapsed_minutes=elapsed_secs // 60,
+                    elapsed_seconds=elapsed_secs,
                     pause_reason=s.pause_reason,
                 )
             )
@@ -645,11 +636,7 @@ class WorkSessionService:
                 # Only RUNNING sessions accrue additional time up to `now`;
                 # PAUSED sessions already had their time counted at pause.
                 if session.status == "RUNNING":
-                    start = session.start_time
-                    if start.tzinfo is None:
-                        start = start.replace(tzinfo=timezone.utc)
-                    diff = int((now - start).total_seconds() / 60.0)
-                    session.duration_minutes += max(0, diff)
+                    self._add_active_duration(session, now)
                 session.end_time = now
                 session.status = "ABANDONED"
                 session.ended_by = self.current_user_id
@@ -696,13 +683,112 @@ class WorkSessionService:
             )
 
     @staticmethod
-    def _elapsed_seconds(start_time: datetime, end_time: datetime) -> float:
+    def _normalize_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
+
+    @classmethod
+    def _elapsed_seconds(cls, start_time: datetime, end_time: datetime) -> float:
         """Compute non-negative elapsed seconds, normalizing naive timestamps to UTC."""
-        if start_time.tzinfo is None:
-            start_time = start_time.replace(tzinfo=timezone.utc)
-        if end_time.tzinfo is None:
-            end_time = end_time.replace(tzinfo=timezone.utc)
-        return max(0.0, (end_time - start_time).total_seconds())
+        start_utc = cls._normalize_utc(start_time)
+        end_utc = cls._normalize_utc(end_time)
+        return max(0.0, (end_utc - start_utc).total_seconds())
+
+    @staticmethod
+    def _get_accumulated_seconds(session: TaskWorkSession) -> int:
+        dur_secs = getattr(session, "duration_seconds", None)
+        if isinstance(dur_secs, int) and dur_secs > 0:
+            return dur_secs
+        dur_mins = getattr(session, "duration_minutes", None)
+        if isinstance(dur_mins, int) and dur_mins > 0:
+            return dur_mins * 60
+        return 0
+
+    @classmethod
+    def _close_active_segment(
+        cls,
+        session: TaskWorkSession,
+        active_start: datetime,
+        end_utc: datetime,
+        prior_secs: int,
+    ) -> None:
+        raw_segments = getattr(session, "active_segments", None)
+        segments = (
+            [dict(s) for s in raw_segments] if isinstance(raw_segments, list) else []
+        )
+        if segments:
+            if segments[-1].get("end") is None:
+                segments[-1]["end"] = end_utc.isoformat()
+            else:
+                segments.append({
+                    "start": cls._normalize_utc(active_start).isoformat(),
+                    "end": end_utc.isoformat(),
+                })
+        else:
+            if prior_secs > 0 and session.start_time:
+                prior_start = cls._normalize_utc(session.start_time)
+                prior_end = prior_start + timedelta(seconds=prior_secs)
+                segments.append({
+                    "start": prior_start.isoformat(),
+                    "end": prior_end.isoformat(),
+                })
+            segments.append({
+                "start": cls._normalize_utc(active_start).isoformat(),
+                "end": end_utc.isoformat(),
+            })
+        session.active_segments = segments
+
+    @classmethod
+    def open_active_segment(
+        cls, session: TaskWorkSession, start_time: datetime
+    ) -> None:
+        start_utc = cls._normalize_utc(start_time)
+        raw_segments = getattr(session, "active_segments", None)
+        segments = (
+            [dict(s) for s in raw_segments] if isinstance(raw_segments, list) else []
+        )
+        if not segments:
+            prior_secs = cls._get_accumulated_seconds(session)
+            if prior_secs > 0 and session.start_time:
+                prior_start = cls._normalize_utc(session.start_time)
+                prior_end = prior_start + timedelta(seconds=prior_secs)
+                segments.append({
+                    "start": prior_start.isoformat(),
+                    "end": prior_end.isoformat(),
+                })
+        segments.append({
+            "start": start_utc.isoformat(),
+            "end": None,
+        })
+        session.active_segments = segments
+
+    @classmethod
+    def accumulate_active_duration(
+        cls, session: TaskWorkSession, end_time: datetime
+    ) -> None:
+        active_start = session.active_started_at or session.start_time
+        end_utc = cls._normalize_utc(end_time)
+        elapsed_secs = int(cls._elapsed_seconds(active_start, end_utc))
+        base_secs = cls._get_accumulated_seconds(session)
+        total_secs = base_secs + elapsed_secs
+        session.duration_seconds = total_secs
+        session.duration_minutes = total_secs // 60
+        cls._close_active_segment(session, active_start, end_utc, base_secs)
+        session.active_started_at = None
+
+    def _add_active_duration(
+        self, session: TaskWorkSession, end_time: datetime
+    ) -> None:
+        self.accumulate_active_duration(session, end_time)
+
+    def _total_elapsed_seconds(self, session: TaskWorkSession, now: datetime) -> int:
+        active_start = session.active_started_at or session.start_time
+        current_segment = int(self._elapsed_seconds(active_start, now))
+        return self._get_accumulated_seconds(session) + current_segment
+
+    def _total_elapsed_minutes(self, session: TaskWorkSession, now: datetime) -> int:
+        return self._total_elapsed_seconds(session, now) // 60
 
     def _recompute_task_actual_hours(self, task_id: UUID) -> None:
         """Delegate to TimeEntryService so task.actual_hours has one source of truth."""
@@ -711,8 +797,9 @@ class WorkSessionService:
 
     def _resolve_session_hours(self, session: TaskWorkSession) -> float:
         """Convert a completed session's duration to billable hours (>= 0.01h if >= 1s)."""
-        if session.duration_minutes and session.duration_minutes >= 1:
-            return max(0.01, round(session.duration_minutes / 60.0, 2))
+        total_secs = self._get_accumulated_seconds(session)
+        if total_secs >= 1:
+            return max(0.01, round(total_secs / 3600.0, 2))
         if session.start_time and session.end_time:
             elapsed_secs = self._elapsed_seconds(session.start_time, session.end_time)
             if elapsed_secs >= 1.0:
@@ -797,6 +884,7 @@ class WorkSessionService:
         )
 
     def _build_read(self, session: TaskWorkSession) -> WorkSessionRead:
+        dur_secs = self._get_accumulated_seconds(session)
         return WorkSessionRead(
             id=session.id,
             employee_id=session.employee_id,
@@ -806,6 +894,7 @@ class WorkSessionService:
             start_time=session.start_time,
             end_time=session.end_time,
             duration_minutes=session.duration_minutes,
+            duration_seconds=dur_secs,
             status=session.status,
             started_by=session.started_by,
             ended_by=session.ended_by,

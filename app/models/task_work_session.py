@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
@@ -54,11 +55,20 @@ class TaskWorkSession(Base):
     start_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    active_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     end_time: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     duration_minutes: Mapped[int] = mapped_column(
         Integer, default=0, nullable=False
+    )
+    duration_seconds: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False
+    )
+    active_segments: Mapped[list[dict[str, str | None]] | None] = mapped_column(
+        JSON, nullable=True
     )
     status: Mapped[str] = mapped_column(
         String(20), default="RUNNING", nullable=False

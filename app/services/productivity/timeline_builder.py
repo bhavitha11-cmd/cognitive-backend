@@ -9,7 +9,7 @@ from app.models.employee_break import EmployeeBreak
 from app.models.task_work_session import TaskWorkSession
 from app.models.idle_classification import IdleClassification
 from app.models.idle_reason_master import IdleReasonMaster
-from app.services.productivity.kpi_calculator import IST, get_day_boundaries_utc
+from app.services.productivity.kpi_calculator import IST, KPICalculator, get_day_boundaries_utc
 
 _EVENT_PRIORITY = {
     "CLOCK_IN": 0,
@@ -124,40 +124,73 @@ class TimelineBuilder:
         ).all()
 
         for s in sessions:
-            s_start = s.start_time
-            s_end = s.end_time or now_utc
-            active_intervals.append((s_start, s_end, "TASK", s))
-
             task_code = s.task.task_code if s.task else "TSK"
             task_title = s.task.title if s.task else "Unknown Task"
             project_name = s.project.name if s.project else "Unknown Project"
 
-            timeline.append({
-                "time": to_ist(s_start).isoformat(),
-                "event_type": "TASK_START",
-                "title": "Task Started" if s.session_type == "REGULAR" else "Rework Started",
-                "description": f"Started working on [{task_code}] {task_title}",
-                "metadata": {
-                    "session_id": str(s.id),
-                    "task_id": str(s.task_id),
-                    "task_code": task_code,
-                    "task_title": task_title,
-                    "project_name": project_name,
-                    "session_type": s.session_type
-                }
-            })
+            intervals = KPICalculator.extract_session_intervals(s, now_utc)
+            if not intervals:
+                s_start = s.start_time
+                s_end = s.end_time or now_utc
+                intervals = [(s_start, s_end)]
 
-            if s.end_time:
-                timeline.append({
-                    "time": to_ist(s.end_time).isoformat(),
-                    "event_type": "TASK_END",
-                    "title": "Task Session Ended" if s.status == "COMPLETED" else "Task Paused",
-                    "description": s.remarks or f"Finished session for [{task_code}]",
-                    "metadata": {
-                        "session_id": str(s.id),
-                        "status": s.status
-                    }
-                })
+            for idx, (seg_start, seg_end) in enumerate(intervals):
+                active_intervals.append((seg_start, seg_end, "TASK", s))
+
+                if idx == 0:
+                    timeline.append({
+                        "time": to_ist(seg_start).isoformat(),
+                        "event_type": "TASK_START",
+                        "title": "Task Started" if s.session_type == "REGULAR" else "Rework Started",
+                        "description": f"Started working on [{task_code}] {task_title}",
+                        "metadata": {
+                            "session_id": str(s.id),
+                            "task_id": str(s.task_id),
+                            "task_code": task_code,
+                            "task_title": task_title,
+                            "project_name": project_name,
+                            "session_type": s.session_type
+                        }
+                    })
+                else:
+                    timeline.append({
+                        "time": to_ist(seg_start).isoformat(),
+                        "event_type": "TASK_RESUME",
+                        "title": "Task Resumed",
+                        "description": f"Resumed working on [{task_code}] {task_title}",
+                        "metadata": {
+                            "session_id": str(s.id),
+                            "task_id": str(s.task_id),
+                            "task_code": task_code,
+                            "task_title": task_title,
+                            "project_name": project_name,
+                            "session_type": s.session_type
+                        }
+                    })
+
+                is_last = idx == len(intervals) - 1
+                if not is_last:
+                    timeline.append({
+                        "time": to_ist(seg_end).isoformat(),
+                        "event_type": "TASK_END",
+                        "title": "Task Paused",
+                        "description": f"Paused session for [{task_code}]",
+                        "metadata": {
+                            "session_id": str(s.id),
+                            "status": "PAUSED"
+                        }
+                    })
+                elif s.end_time:
+                    timeline.append({
+                        "time": to_ist(s.end_time).isoformat(),
+                        "event_type": "TASK_END",
+                        "title": "Task Session Ended" if s.status == "COMPLETED" else "Task Paused",
+                        "description": s.remarks or f"Finished session for [{task_code}]",
+                        "metadata": {
+                            "session_id": str(s.id),
+                            "status": s.status
+                        }
+                    })
 
         # 4. Compute Gaps (Idle Gaps)
         # Sort active intervals chronologically

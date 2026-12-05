@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
+from app.core.org_time import business_date
 from app.database.session import get_db
 from app.dependencies import get_current_user
 from app.core.rbac import UserContext, require_data_access, DataAccessLevel
@@ -77,7 +78,7 @@ def get_employee_productivity(
     _check_employee_access(employee_id, user_ctx, db)
 
     if not to_date:
-        to_date = datetime.now(timezone.utc).date()
+        to_date = business_date()
     if not from_date:
         from_date = to_date - timedelta(days=30)
 
@@ -109,7 +110,7 @@ def get_employee_timeline(
     target_emp_id = employee_id or user_ctx.employee_id
     _check_employee_access(target_emp_id, user_ctx, db)
 
-    target_date = query_date or datetime.now(timezone.utc).date()
+    target_date = query_date or business_date()
 
     try:
         timeline = service.get_timeline(target_emp_id, target_date)

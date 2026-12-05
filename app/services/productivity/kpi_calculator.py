@@ -184,6 +184,71 @@ class KPICalculator:
                 merged.append(current)
         return merged
 
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
+
+    @classmethod
+    def extract_session_intervals(
+        cls, s: TaskWorkSession, now_utc: datetime
+    ) -> list[tuple[datetime, datetime]]:
+        """Extract active (start, end) UTC intervals for a work session, excluding pauses."""
+        now_u = cls._ensure_utc(now_utc)
+        raw_segments = getattr(s, "active_segments", None)
+        if isinstance(raw_segments, list) and len(raw_segments) > 0:
+            intervals: list[tuple[datetime, datetime]] = []
+            for seg in raw_segments:
+                start_raw = seg.get("start")
+                if not start_raw:
+                    continue
+                seg_start = cls._ensure_utc(datetime.fromisoformat(start_raw))
+                end_raw = seg.get("end")
+                if end_raw:
+                    seg_end = cls._ensure_utc(datetime.fromisoformat(end_raw))
+                elif s.status == "RUNNING":
+                    seg_end = now_u
+                elif s.end_time:
+                    seg_end = cls._ensure_utc(s.end_time)
+                else:
+                    seg_end = seg_start
+                if seg_start < seg_end:
+                    intervals.append((seg_start, seg_end))
+            return intervals
+
+        s_start = cls._ensure_utc(s.start_time)
+        dur_secs = getattr(s, "duration_seconds", None)
+        acc_secs = (
+            dur_secs
+            if isinstance(dur_secs, int) and dur_secs > 0
+            else ((s.duration_minutes or 0) * 60)
+        )
+        if s.status == "RUNNING":
+            active_start_raw = getattr(s, "active_started_at", None)
+            if active_start_raw:
+                active_start = cls._ensure_utc(active_start_raw)
+                res: list[tuple[datetime, datetime]] = []
+                if acc_secs > 0 and active_start > s_start:
+                    prior_end = min(active_start, s_start + timedelta(seconds=acc_secs))
+                    if s_start < prior_end:
+                        res.append((s_start, prior_end))
+                if active_start < now_u:
+                    res.append((active_start, now_u))
+                return res
+            s_end = cls._ensure_utc(s.end_time) if s.end_time else now_u
+            return [(s_start, s_end)] if s_start < s_end else []
+
+        s_end = cls._ensure_utc(s.end_time) if s.end_time else None
+        if acc_secs > 0:
+            if s_end and (s_end - s_start).total_seconds() > acc_secs + 5:
+                s_end = s_start + timedelta(seconds=acc_secs)
+            elif not s_end:
+                s_end = s_start + timedelta(seconds=acc_secs)
+        elif not s_end:
+            s_end = s_start
+        return [(s_start, s_end)] if s_start < s_end else []
+
     @classmethod
     def subtract_intervals(
         cls,
@@ -314,13 +379,7 @@ class KPICalculator:
 
         task_sessions = []
         for s in sessions:
-            s_start = s.start_time
-            s_end = s.end_time
-            if s.status == "RUNNING" and not s_end:
-                s_end = now_utc
-            elif not s_end:
-                s_end = s_start + timedelta(minutes=(s.duration_minutes or 0))
-            task_sessions.append((s_start, s_end))
+            task_sessions.extend(cls.extract_session_intervals(s, now_utc))
 
         # Calculate using consistent processing order
         clamped_breaks = []
@@ -443,13 +502,7 @@ class KPICalculator:
 
             task_sessions = []
             for s in sessions_by_emp.get(emp_id, []):
-                s_start = s.start_time
-                s_end = s.end_time
-                if s.status == "RUNNING" and not s_end:
-                    s_end = now_utc
-                elif not s_end:
-                    s_end = s_start + timedelta(minutes=(s.duration_minutes or 0))
-                task_sessions.append((s_start, s_end))
+                task_sessions.extend(cls.extract_session_intervals(s, now_utc))
 
             clamped_breaks = []
             for b_start, b_end in break_sessions:

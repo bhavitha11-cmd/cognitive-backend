@@ -45,7 +45,6 @@ MODULE_REGISTRY: list[tuple] = [
         ("org_chart", "Org Chart", "/hr/organization-chart", None, 5, True, True, False),
         ("offboarding", "Offboarding", "/hr/offboarding", None, 6, True, True, False),
         ("audit_logs", "Audit Logs", "/hr/audit-logs", None, 7, True, True, True),
-        ("attendance_settings", "Attendance Settings", "/hr/attendance-settings", None, 8, True, True, False),
     ]),
     ("projects", "Projects", "FolderOutlinedIcon", 4, [
         ("projects", "Projects", "/projects", None, 1, True, True, False),
@@ -158,6 +157,20 @@ def seed_modules_and_features(db: Session) -> None:
 
         if features_created > 0:
             logger.info(f"Seeded module '{mod_key}' with {features_created} new features.")
+
+    # Retire deprecated attendance_settings feature from existing databases
+    deprecated_feat = db.scalar(
+        select(Feature).where(Feature.feature_key == "attendance_settings")
+    )
+    if deprecated_feat and (
+        deprecated_feat.is_active
+        or deprecated_feat.menu_visible
+        or deprecated_feat.permission_enabled
+    ):
+        deprecated_feat.is_active = False
+        deprecated_feat.menu_visible = False
+        deprecated_feat.permission_enabled = False
+        logger.info("Retired deprecated 'attendance_settings' feature.")
 
     db.commit()
     logger.info("Module & Feature seeding complete.")

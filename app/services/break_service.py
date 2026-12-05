@@ -15,6 +15,7 @@ from app.models.employee_break import EmployeeBreak
 from app.models.task_work_session import TaskWorkSession
 from app.schemas.employee_break import BreakRead
 from app.services.audit_service import AuditService
+from app.services.work_session_service import WorkSessionService
 
 
 class BreakService:
@@ -72,8 +73,7 @@ class BreakService:
             now = datetime.now(timezone.utc)
             running_session.end_time = now
             running_session.status = "PAUSED"
-            diff = (now - running_session.start_time).total_seconds() / 60.0
-            running_session.duration_minutes += int(diff)
+            WorkSessionService.accumulate_active_duration(running_session, now)
             running_session.pause_reason = "Auto-paused: break started"
             self.db.flush()
 
@@ -167,10 +167,11 @@ class BreakService:
             .order_by(TaskWorkSession.end_time.desc())
         )
         if paused_session:
-            paused_session.start_time = now
+            paused_session.active_started_at = now
             paused_session.end_time = None
             paused_session.status = "RUNNING"
             paused_session.pause_reason = None
+            WorkSessionService.open_active_segment(paused_session, now)
             self.db.flush()
 
             AuditService.log(

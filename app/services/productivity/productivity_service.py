@@ -3,6 +3,7 @@ from typing import Any, Optional
 import uuid
 from sqlalchemy.orm import Session
 
+from app.core.org_time import business_date
 from app.models.idle_classification import IdleClassification
 from app.models.idle_reason_master import IdleReasonMaster
 from app.services.productivity.policy_resolver import PolicyResolver
@@ -20,7 +21,7 @@ class WorkforceProductivityService:
     def get_today_kpis(self, employee_id: uuid.UUID) -> dict[str, Any]:
         """Fetch today's productivity KPIs for the employee, enriched with yesterday's trend analysis."""
         now_utc = datetime.now(timezone.utc)
-        today = now_utc.date()
+        today = business_date(now_utc)
         yesterday = today - timedelta(days=1)
 
         rule = PolicyResolver.get_rule(self.db)
