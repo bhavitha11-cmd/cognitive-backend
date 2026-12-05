@@ -5,6 +5,8 @@ from app.services.working_day_engine import WorkingDayEngine
 from app.models.calendar_settings import CalendarSettings
 from app.models.holiday import Holiday
 
+WORKING_DAYS = {"MON", "TUE", "WED", "THU", "FRI", "SAT"}
+
 
 @pytest.fixture
 def mock_db():
@@ -58,6 +60,7 @@ def test_is_off_day_precedence_no_double_counting(mock_db):
     rules = {"SAT": [2]}
     # Setup holidays: July 11, 2026 (which is 2nd Saturday)
     with patch.object(WorkingDayEngine, "_get_weekly_off_rules", return_value=rules), \
+         patch.object(WorkingDayEngine, "_get_working_days", return_value=WORKING_DAYS), \
          patch.object(WorkingDayEngine, "_get_weekend_days", return_value={"SUN"}), \
          patch.object(WorkingDayEngine, "is_holiday", return_value=True):
         
@@ -73,6 +76,7 @@ def test_count_working_days_with_rules(mock_db):
     # If SAT [2] is weekly off, working days should be 5 (Mon-Fri)
     rules = {"SAT": [2]}
     with patch.object(WorkingDayEngine, "_get_weekly_off_rules", return_value=rules), \
+         patch.object(WorkingDayEngine, "_get_working_days", return_value=WORKING_DAYS), \
          patch.object(WorkingDayEngine, "_get_weekend_days", return_value={"SUN"}), \
          patch.object(WorkingDayEngine, "get_holidays_in_range", return_value=set()):
         
@@ -91,6 +95,7 @@ def test_calculate_end_date_with_rules(mock_db):
     # End date should be Mon July 13.
     rules = {"SAT": [2]}
     with patch.object(WorkingDayEngine, "_get_weekly_off_rules", return_value=rules), \
+         patch.object(WorkingDayEngine, "_get_working_days", return_value=WORKING_DAYS), \
          patch.object(WorkingDayEngine, "_get_weekend_days", return_value={"SUN"}), \
          patch.object(WorkingDayEngine, "_get_daily_hours", return_value=8.0), \
          patch.object(WorkingDayEngine, "get_holidays_in_range", return_value=set()):

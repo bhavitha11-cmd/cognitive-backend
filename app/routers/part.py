@@ -68,6 +68,23 @@ def get_part_project_details(part_number: str, db: Session = Depends(get_db)):
             detail="No project is associated with the selected Part Number.",
         )
 
+    from app.models.task import Task
+    from sqlalchemy import func
+
+    allocated_task_hours = round(float(
+        db.scalar(
+            select(func.coalesce(func.sum(Task.estimated_hours), 0)).where(
+                and_(
+                    Task.project_id == project.id,
+                    Task.is_active == True,  # noqa: E712
+                    Task.status != "CANCELLED",
+                )
+            )
+        ) or 0.0
+    ), 2)
+    part_estimated_hours = round(float(project.estimated_hours or 0.0), 2)
+    remaining_hours = round(max(0.0, part_estimated_hours - allocated_task_hours), 2)
+
     client_name = project.client.name if project.client else None
     pm_name = None
     if project.project_manager:
@@ -87,6 +104,9 @@ def get_part_project_details(part_number: str, db: Session = Depends(get_db)):
         "priority": project.priority,
         "plannedEndDate": project.planned_end_date.isoformat() if project.planned_end_date else None,
         "plannedStartDate": project.planned_start_date.isoformat() if project.planned_start_date else None,
+        "estimatedHours": part_estimated_hours,
+        "allocatedTaskHours": allocated_task_hours,
+        "remainingHours": remaining_hours,
     }
 
     return APIResponse(

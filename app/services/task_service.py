@@ -1,8 +1,8 @@
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from app.models.employee import Employee
@@ -149,14 +149,17 @@ class TaskService:
             raise ValueError("Selected team must belong to the same department as the project")
 
         # Validate task planned dates against project boundaries
-        if data.planned_end_date and hasattr(project, "planned_end_date") and project.planned_end_date:
-            if data.planned_end_date > project.planned_end_date:
-                raise ValueError(
-                    f"Task Planned End Date ({data.planned_end_date}) cannot be after "
-                    f"the Project End Date ({project.planned_end_date})."
-                )
-        if data.planned_start_date and data.planned_end_date and data.planned_start_date > data.planned_end_date:
-            raise ValueError("Task Planned Start Date cannot be after its Planned End Date.")
+        self._validate_task_planned_dates(project, data.planned_start_date, data.planned_end_date)
+
+        # Enforce: cumulative estimated hours of active non-cancelled tasks <= Part estimated_hours
+        if data.status != "CANCELLED":
+            self._validate_part_estimated_hours_budget(project, data.estimated_hours)
+            self._validate_schedule_capacity(
+                planned_start=data.planned_start_date,
+                planned_end=data.planned_end_date,
+                estimated_hours=data.estimated_hours,
+                employee_id=data.assigned_employee_id,
+            )
 
         # Enforce: only project members, PM, or admins can create tasks
         if user_context is not None:
@@ -324,8 +327,74 @@ class TaskService:
                 if "progress" not in update_data:
                     update_data["progress"] = 1.0
 
+        # Enforce: task planned dates within Part's planned date range
+        if "planned_start_date" in update_data or "planned_end_date" in update_data:
+            project = self._get_project(task.project_id)
+            if project:
+                self._validate_task_planned_dates(
+                    project,
+                    update_data.get("planned_start_date", task.planned_start_date),
+                    update_data.get("planned_end_date", task.planned_end_date),
+                )
+
+        # Enforce: cumulative estimated hours of active non-cancelled tasks <= Part estimated_hours
+        resulting_is_active = update_data.get("is_active", task.is_active)
+        resulting_status = update_data.get("status", task.status)
+        resulting_est_hours = update_data.get("estimated_hours", task.estimated_hours)
+        was_active_non_cancelled = bool(task.is_active) and task.status != "CANCELLED"
+        will_count = bool(resulting_is_active) and resulting_status != "CANCELLED"
+        hours_changed = (
+            "estimated_hours" in update_data
+            and round(float(update_data["estimated_hours"] or 0.0), 2)
+            != round(float(task.estimated_hours or 0.0), 2)
+        )
+        if will_count and (hours_changed or not was_active_non_cancelled):
+            project = self._get_project(task.project_id)
+            if project:
+                self._validate_part_estimated_hours_budget(
+                    project, resulting_est_hours, exclude_task_id=task.id
+                )
+
+        # Enforce: calendar & assignee capacity when schedule/hours/assignee changes
+        dates_changed = (
+            "planned_start_date" in update_data
+            or "planned_end_date" in update_data
+        )
+        effective_emp_id = (
+            assigned_employee_id
+            if has_assignee_field
+            else next(
+                (a.employee_id for a in (task.assignments or []) if a.status != "CANCELLED"),
+                None,
+            )
+        )
+        if will_count and (hours_changed or dates_changed or has_assignee_field or not was_active_non_cancelled):
+            self._validate_schedule_capacity(
+                planned_start=update_data.get("planned_start_date", task.planned_start_date),
+                planned_end=update_data.get("planned_end_date", task.planned_end_date),
+                estimated_hours=resulting_est_hours,
+                employee_id=effective_emp_id,
+                exclude_task_id=task.id,
+            )
+
+        old_task_hours = round(float(task.estimated_hours or 0.0), 2)
         old_values = {k: getattr(task, k, None) for k in update_data}
         task = self.repo.update(task, update_data)
+
+        # Keep single active assignment schedule/hours synced if assignee did not change
+        if not has_assignee_field and (hours_changed or dates_changed):
+            active_assigns = [a for a in (task.assignments or []) if a.status != "CANCELLED"]
+            if len(active_assigns) == 1:
+                assign = active_assigns[0]
+                assign_updates = {}
+                if hours_changed and round(float(assign.assigned_hours or 0.0), 2) == old_task_hours:
+                    assign_updates["assigned_hours"] = float(task.estimated_hours or 0.0)
+                if "planned_start_date" in update_data:
+                    assign_updates["planned_start_date"] = task.planned_start_date
+                if "planned_end_date" in update_data:
+                    assign_updates["planned_end_date"] = task.planned_end_date
+                if assign_updates:
+                    self.repo.update_assignment(assign, assign_updates)
 
         # Handle assignee changes
         if has_assignee_field:
@@ -501,6 +570,286 @@ class TaskService:
     def _get_scope(self, scope_id: UUID):
         from app.models.scope_of_work import ScopeOfWork
         return self.db.get(ScopeOfWork, scope_id)
+
+    def get_employee_availability(
+        self,
+        employee_id: UUID,
+        min_start_date: date | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        hours: float | None = None,
+        exclude_task_id: UUID | None = None,
+    ) -> dict:
+        """Compute an employee's booked/available hours and next free start/end dates
+        using CalendarSettings.working_hours_per_day and WorkingDayEngine rules."""
+        from app.services.working_day_engine import WorkingDayEngine
+
+        employee = self.db.get(Employee, employee_id)
+        if not employee:
+            raise ValueError(f"Employee with id {employee_id} not found")
+
+        base_start = min_start_date or date.today()
+        filters = [
+            TaskAssignment.employee_id == employee_id,
+            TaskAssignment.status != "CANCELLED",
+            Task.is_active == True,  # noqa: E712
+            Task.status.notin_(["COMPLETED", "CANCELLED"]),
+        ]
+        if exclude_task_id is not None:
+            filters.append(Task.id != exclude_task_id)
+
+        rows = self.db.execute(
+            select(TaskAssignment, Task)
+            .join(Task, Task.id == TaskAssignment.task_id)
+            .where(*filters)
+        ).all()
+
+        scan_min = base_start
+        scan_max = max(base_start + timedelta(days=365), end_date or base_start)
+        if start_date:
+            scan_min = min(scan_min, start_date)
+            scan_max = max(scan_max, start_date + timedelta(days=365))
+
+        for assignment, task in rows:
+            t_start = assignment.planned_start_date or task.planned_start_date
+            t_end = assignment.planned_end_date or task.planned_end_date
+            if t_start and t_start < scan_min:
+                scan_min = t_start
+            if t_end and t_end > scan_max:
+                scan_max = t_end
+
+        daily_hours, working_days, weekend_days, off_rules, holidays = (
+            WorkingDayEngine.get_calendar_rules(scan_min, scan_max, self.db)
+        )
+
+        def _is_working(d: date) -> bool:
+            return not WorkingDayEngine.is_off_day_with_rules(
+                d, working_days, weekend_days, off_rules, holidays
+            )
+
+        booked_by_date: dict[date, float] = {}
+        for assignment, task in rows:
+            t_start = assignment.planned_start_date or task.planned_start_date
+            t_end = assignment.planned_end_date or task.planned_end_date
+            t_hours = float(
+                assignment.assigned_hours
+                if assignment.assigned_hours and float(assignment.assigned_hours) > 0
+                else (task.estimated_hours or 0.0)
+            )
+            if not t_start or t_hours <= 0:
+                continue
+            if not t_end or t_end < t_start:
+                t_end = t_start
+
+            work_days_in_task: list[date] = []
+            cur = t_start
+            while cur <= t_end:
+                if _is_working(cur):
+                    work_days_in_task.append(cur)
+                cur += timedelta(days=1)
+
+            if not work_days_in_task:
+                booked_by_date[t_start] = booked_by_date.get(t_start, 0.0) + t_hours
+            else:
+                rem = t_hours
+                for idx, d in enumerate(work_days_in_task):
+                    alloc = rem if idx == len(work_days_in_task) - 1 else min(daily_hours, rem)
+                    booked_by_date[d] = booked_by_date.get(d, 0.0) + alloc
+                    rem = max(0.0, rem - alloc)
+                    if rem <= 1e-6:
+                        break
+
+        # Find first working day >= base_start and first working day with free capacity > 0
+        first_working_from_base: date | None = None
+        recommended_start: date | None = None
+        cur = base_start
+        for _ in range(366):
+            if _is_working(cur):
+                if first_working_from_base is None:
+                    first_working_from_base = cur
+                if booked_by_date.get(cur, 0.0) < daily_hours - 1e-6:
+                    recommended_start = cur
+                    break
+            cur += timedelta(days=1)
+
+        if first_working_from_base is None:
+            first_working_from_base = base_start
+        if recommended_start is None:
+            recommended_start = first_working_from_base
+
+        def _calc_end_for_anchor(anchor: date, effort: float | None) -> date:
+            if not effort or effort <= 0:
+                d = anchor
+                for _ in range(366):
+                    if _is_working(d):
+                        return d
+                    d += timedelta(days=1)
+                return anchor
+            rem = float(effort)
+            d = anchor
+            last_working = anchor
+            for _ in range(730):
+                if _is_working(d):
+                    day_free = max(0.0, daily_hours - booked_by_date.get(d, 0.0))
+                    if day_free > 1e-6:
+                        last_working = d
+                        if rem <= day_free + 1e-6:
+                            return last_working
+                        rem -= day_free
+                d += timedelta(days=1)
+            return last_working
+
+        recommended_end = _calc_end_for_anchor(recommended_start, hours)
+        suggested_end_for_start = (
+            _calc_end_for_anchor(start_date, hours) if start_date else None
+        )
+
+        calendar_capacity = 0.0
+        booked_hours = 0.0
+        if start_date and end_date and start_date <= end_date:
+            cur = start_date
+            while cur <= end_date:
+                if _is_working(cur):
+                    calendar_capacity += daily_hours
+                    booked_hours += booked_by_date.get(cur, 0.0)
+                cur += timedelta(days=1)
+
+        calendar_capacity = round(calendar_capacity, 2)
+        booked_hours = round(booked_hours, 2)
+        available_capacity = round(max(0.0, calendar_capacity - booked_hours), 2)
+
+        return {
+            "employee_id": str(employee_id),
+            "working_hours_per_day": round(daily_hours, 2),
+            "min_start_date": base_start.isoformat(),
+            "first_working_date": first_working_from_base.isoformat(),
+            "booked_on_first_working_date": round(
+                booked_by_date.get(first_working_from_base, 0.0), 2
+            ),
+            "recommended_start_date": recommended_start.isoformat(),
+            "free_on_recommended_start": round(
+                max(0.0, daily_hours - booked_by_date.get(recommended_start, 0.0)), 2
+            ),
+            "recommended_end_date": recommended_end.isoformat(),
+            "suggested_end_date_for_start": (
+                suggested_end_for_start.isoformat() if suggested_end_for_start else None
+            ),
+            "calendar_capacity": calendar_capacity,
+            "booked_hours": booked_hours,
+            "available_capacity": available_capacity,
+        }
+
+    def _validate_schedule_capacity(
+        self,
+        planned_start: date | None,
+        planned_end: date | None,
+        estimated_hours: float | None,
+        employee_id: UUID | None = None,
+        exclude_task_id: UUID | None = None,
+    ) -> None:
+        """Validate task hours against calendar working hours and assignee availability."""
+        est = round(float(estimated_hours or 0.0), 2)
+        if not planned_start or not planned_end or est <= 0:
+            return
+
+        from app.models.calendar_settings import CalendarSettings
+        from app.services.working_day_engine import WorkingDayEngine
+
+        if self.db.scalar(select(CalendarSettings.id)) is None:
+            return
+
+        calendar_cap = round(
+            WorkingDayEngine.calculate_working_hours(planned_start, planned_end, self.db), 2
+        )
+        if est > calendar_cap:
+            raise ValueError(
+                f"Estimated hours ({est}h) exceed available calendar working hours ({calendar_cap}h) "
+                f"between {planned_start} and {planned_end}."
+            )
+
+        if employee_id is not None:
+            avail = self.get_employee_availability(
+                employee_id=employee_id,
+                min_start_date=planned_start,
+                start_date=planned_start,
+                end_date=planned_end,
+                hours=est,
+                exclude_task_id=exclude_task_id,
+            )
+            emp_cap = float(avail["available_capacity"])
+            if est > emp_cap:
+                raise ValueError(
+                    f"Estimated hours ({est}h) exceed the assignee's remaining capacity "
+                    f"({emp_cap}h available of {avail['calendar_capacity']}h calendar, "
+                    f"{avail['booked_hours']}h already booked) between {planned_start} and {planned_end}."
+                )
+
+    def _validate_task_planned_dates(
+        self,
+        project,
+        planned_start: date | None,
+        planned_end: date | None,
+    ) -> None:
+        """Ensure task planned dates stay within the Part's planned date range."""
+        if planned_start and planned_end and planned_start > planned_end:
+            raise ValueError("Task Planned Start Date cannot be after its Planned End Date.")
+
+        proj_start = getattr(project, "planned_start_date", None)
+        if isinstance(proj_start, date):
+            if planned_start and planned_start < proj_start:
+                raise ValueError(
+                    f"Task Planned Start Date ({planned_start}) cannot be before "
+                    f"the Part Start Date ({proj_start})."
+                )
+            if planned_end and planned_end < proj_start:
+                raise ValueError(
+                    f"Task Planned End Date ({planned_end}) cannot be before "
+                    f"the Part Start Date ({proj_start})."
+                )
+
+        proj_end = getattr(project, "planned_end_date", None)
+        if isinstance(proj_end, date):
+            if planned_start and planned_start > proj_end:
+                raise ValueError(
+                    f"Task Planned Start Date ({planned_start}) cannot be after "
+                    f"the Part End Date ({proj_end})."
+                )
+            if planned_end and planned_end > proj_end:
+                raise ValueError(
+                    f"Task Planned End Date ({planned_end}) cannot be after "
+                    f"the Part End Date ({proj_end})."
+                )
+
+    def _validate_part_estimated_hours_budget(
+        self,
+        project,
+        requested_hours: float | None,
+        exclude_task_id: UUID | None = None,
+    ) -> None:
+        """Ensure SUM(active non-cancelled task estimated_hours) <= project.estimated_hours."""
+        part_estimated_hours = round(float(getattr(project, "estimated_hours", 0.0) or 0.0), 2)
+        filters = [
+            Task.project_id == project.id,
+            Task.is_active == True,  # noqa: E712
+            Task.status != "CANCELLED",
+        ]
+        if exclude_task_id is not None:
+            filters.append(Task.id != exclude_task_id)
+
+        allocated_hours = round(float(
+            self.db.scalar(
+                select(func.coalesce(func.sum(Task.estimated_hours), 0)).where(and_(*filters))
+            ) or 0.0
+        ), 2)
+        requested = round(float(requested_hours or 0.0), 2)
+        new_total = round(allocated_hours + requested, 2)
+        if new_total > part_estimated_hours:
+            remaining = round(max(0.0, part_estimated_hours - allocated_hours), 2)
+            raise ValueError(
+                f"Total task estimated hours ({new_total}h) cannot exceed the Part's estimated hours "
+                f"({part_estimated_hours}h). Already allocated: {allocated_hours}h, "
+                f"remaining: {remaining}h, requested: {requested}h."
+            )
 
     def _increment_project_task_count(self, project) -> None:
         import logging

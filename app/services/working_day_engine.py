@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models.calendar_settings import CalendarSettings
 from app.models.holiday import Holiday
 
 
@@ -17,29 +18,46 @@ class WorkingDayEngine:
     """Stateless utility — all @classmethod or @staticmethod. Never instantiated."""
 
     @staticmethod
-    def _get_weekend_days(db: Session) -> set[str]:
-        from app.models.calendar_settings import CalendarSettings
+    def _get_settings(db: Session) -> CalendarSettings:
         settings = db.scalar(select(CalendarSettings))
-        if settings and settings.weekend_days:
-            return {d.strip().upper() for d in settings.weekend_days.split(",")}
-        return {"SUN"}
+        if settings is None:
+            raise RuntimeError("Calendar settings are not configured.")
+        return settings
 
-    @staticmethod
-    def _get_weekly_off_rules(db: Session) -> dict[str, list[int]]:
+    @classmethod
+    def _get_working_days(cls, db: Session) -> set[str]:
+        settings = cls._get_settings(db)
+        working_days = {
+            day.strip().upper()
+            for day in settings.working_days.split(",")
+            if day.strip()
+        }
+        if not working_days:
+            raise ValueError("Calendar settings must include at least one working day.")
+        return working_days
+
+    @classmethod
+    def _get_weekend_days(cls, db: Session) -> set[str]:
+        settings = cls._get_settings(db)
+        return {
+            day.strip().upper()
+            for day in settings.weekend_days.split(",")
+            if day.strip()
+        }
+
+    @classmethod
+    def _get_weekly_off_rules(cls, db: Session) -> dict[str, list[int]]:
         """Return the weekly off rules dict, e.g. {"SAT": [2, 4]}."""
-        from app.models.calendar_settings import CalendarSettings
-        settings = db.scalar(select(CalendarSettings))
-        if settings and settings.weekly_off_rules:
-            return settings.weekly_off_rules
-        return {}
+        settings = cls._get_settings(db)
+        return settings.weekly_off_rules or {}
 
-    @staticmethod
-    def _get_daily_hours(db: Session) -> float:
-        from app.models.calendar_settings import CalendarSettings
-        settings = db.scalar(select(CalendarSettings))
-        if settings:
-            return float(settings.working_hours_per_day)
-        return 8.0
+    @classmethod
+    def _get_daily_hours(cls, db: Session) -> float:
+        settings = cls._get_settings(db)
+        daily_hours = float(settings.working_hours_per_day)
+        if daily_hours <= 0:
+            raise ValueError("Calendar settings must have positive working hours per day.")
+        return daily_hours
 
     @staticmethod
     def _get_day_ordinal(dt: date) -> int:
@@ -65,6 +83,7 @@ class WorkingDayEngine:
             select(Holiday.id).where(
                 Holiday.date == dt,
                 Holiday.is_active == True,
+                Holiday.affects_working_days == True,
             )
         )
         return result is not None
@@ -88,6 +107,8 @@ class WorkingDayEngine:
         No double-counting — one day is one off day regardless of how many
         rules match it.
         """
+        if _WEEKEND_DAY_NAMES[dt.weekday()] not in cls._get_working_days(db):
+            return True
         if cls.is_weekend(dt, db):
             return True
         if cls.is_weekly_off(dt, db):
@@ -107,6 +128,7 @@ class WorkingDayEngine:
         if start > end:
             return 0
         # Pre-fetch all data to avoid repeated DB calls in the loop
+        working_days = cls._get_working_days(db)
         weekend_days = cls._get_weekend_days(db)
         off_rules = cls._get_weekly_off_rules(db)
         holidays = cls.get_holidays_in_range(start, end, db)
@@ -114,6 +136,9 @@ class WorkingDayEngine:
         current = start
         while current <= end:
             day_name = _WEEKEND_DAY_NAMES[current.weekday()]
+            if day_name not in working_days:
+                current += timedelta(days=1)
+                continue
             # Weekend check
             if day_name in weekend_days:
                 current += timedelta(days=1)
@@ -146,6 +171,7 @@ class WorkingDayEngine:
             return start
         daily_hours = cls._get_daily_hours(db)
         # Pre-fetch settings
+        working_days = cls._get_working_days(db)
         weekend_days = cls._get_weekend_days(db)
         off_rules = cls._get_weekly_off_rules(db)
         holidays = cls.get_holidays_in_range(start, start + timedelta(days=int(hours / daily_hours) * 2 + 30), db)
@@ -156,7 +182,7 @@ class WorkingDayEngine:
             day_name = _WEEKEND_DAY_NAMES[current.weekday()]
             # Check if this day is off (weekend, weekly rule, or holiday)
             is_off = False
-            if day_name in weekend_days:
+            if day_name not in working_days or day_name in weekend_days:
                 is_off = True
             elif day_name in off_rules:
                 ordinal = (current.day - 1) // 7 + 1
@@ -205,11 +231,41 @@ class WorkingDayEngine:
         return cls.calculate_end_date(start, days * daily_hours, db)
 
     @classmethod
+    def get_calendar_rules(
+        cls, start: date, end: date, db: Session
+    ) -> tuple[float, set[str], set[str], dict[str, list[int]], set[date]]:
+        """Fetch daily working hours and calendar off-day rules once for a date range."""
+        daily_hours = cls._get_daily_hours(db)
+        working_days = cls._get_working_days(db)
+        weekend_days = cls._get_weekend_days(db)
+        off_rules = cls._get_weekly_off_rules(db)
+        holidays = cls.get_holidays_in_range(start, end, db)
+        return daily_hours, working_days, weekend_days, off_rules, holidays
+
+    @staticmethod
+    def is_off_day_with_rules(
+        dt: date,
+        working_days: set[str],
+        weekend_days: set[str],
+        off_rules: dict[str, list[int]],
+        holidays: set[date],
+    ) -> bool:
+        day_name = _WEEKEND_DAY_NAMES[dt.weekday()]
+        if day_name not in working_days or day_name in weekend_days:
+            return True
+        if day_name in off_rules:
+            ordinal = (dt.day - 1) // 7 + 1
+            if ordinal in off_rules[day_name]:
+                return True
+        return dt in holidays
+
+    @classmethod
     def get_holidays_in_range(cls, start: date, end: date, db: Session) -> set[date]:
         rows = db.scalars(
             select(Holiday.date).where(
                 Holiday.date.between(start, end),
                 Holiday.is_active == True,
+                Holiday.affects_working_days == True,
             )
         ).all()
         return set(rows)

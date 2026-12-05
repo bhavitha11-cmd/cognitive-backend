@@ -1,4 +1,5 @@
 import uuid
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -153,6 +154,43 @@ def get_next_task_code(
             "suffix": next_suffix,
             "existing_count": len(task_codes),
         },
+    )
+
+
+@router.get(
+    "/employee-availability/{employee_id}",
+    response_model=APIResponse,
+    dependencies=[Depends(require_permission("Tasks", "view"))],
+)
+def get_employee_availability(
+    employee_id: uuid.UUID,
+    min_start_date: date | None = Query(default=None),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    hours: float | None = Query(default=None, ge=0),
+    exclude_task_id: uuid.UUID | None = Query(default=None),
+    service: TaskService = Depends(_get_service),
+):
+    """Return an employee's remaining capacity and next available start/end dates
+    based on calendar_settings.working_hours_per_day and existing active tasks."""
+    try:
+        availability = service.get_employee_availability(
+            employee_id=employee_id,
+            min_start_date=min_start_date,
+            start_date=start_date,
+            end_date=end_date,
+            hours=hours,
+            exclude_task_id=exclude_task_id,
+        )
+    except ValueError as e:
+        code = status.HTTP_404_NOT_FOUND if "not found" in str(e).lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return APIResponse(
+        success=True,
+        message="Employee availability retrieved",
+        data=availability,
     )
 
 

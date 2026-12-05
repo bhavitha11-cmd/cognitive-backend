@@ -297,6 +297,7 @@ class PlanningService:
             if t.planned_start_date:
                 project_start = min(project_start, t.planned_start_date)
 
+        daily_hours = WorkingDayEngine._get_daily_hours(self.db)
         earliest_finish: dict[uuid.UUID, date] = {}
         for t in sorted_tasks:
             dep_dates = []
@@ -307,7 +308,7 @@ class PlanningService:
             est_start = max(project_start, max(dep_dates) if dep_dates else project_start)
 
             remaining = max(0, float(t.estimated_hours) - float(t.actual_hours))
-            duration_days = max(1, round(remaining / 8))
+            duration_days = max(1, round(remaining / daily_hours))
 
             est_end = WorkingDayEngine.add_working_days(est_start, duration_days, self.db)
 

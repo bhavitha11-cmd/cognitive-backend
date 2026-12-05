@@ -294,7 +294,7 @@ class TestRecalculate:
 
     def test_task_in_progress_updates_project_status(self):
         db = MagicMock()
-        project = self._make_project(status="Yet To Start")
+        project = self._make_project(status="Yet To Start", estimated_hours=80.0)
         db.get.return_value = project
 
         task = make_task(status="IN_PROGRESS", estimated_hours=10.0, actual_hours=3.0,
@@ -305,7 +305,7 @@ class TestRecalculate:
             result = ProjectMetricsService.recalculate(db, project.id)
 
         assert result["new"]["status"] == "In Progress"
-        assert result["new"]["estimated_hours"] == 10.0
+        assert result["new"]["estimated_hours"] == 80.0
         assert result["new"]["actual_hours"] == 3.0
         assert result["new"]["actual_start_date"] == str(date(2026, 1, 1))
         assert result["new"]["actual_end_date"] is None

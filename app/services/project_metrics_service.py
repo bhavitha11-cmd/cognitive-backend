@@ -5,12 +5,14 @@ Centralized service that recomputes ALL project-level derived fields from
 tasks and persists them in a single atomic UPDATE.
 
 Fields auto-managed:
-  - estimated_hours   → SUM(task.estimated_hours)  [= "planned hours"]
   - actual_hours      → SUM(task.actual_hours)
   - actual_start_date → MIN(task.actual_start_date) where not null
   - actual_end_date   → MAX(task.actual_end_date)   only if ALL tasks closed
   - progress          → SUM(completed_task est_hours) / SUM(all est_hours) * 100
   - status            → priority-rule derivation from task statuses
+
+Note: project.estimated_hours, planned_start_date, and planned_end_date are
+user-defined on the Part and are NOT overwritten by task recalculation.
 
 Invoke via:
     ProjectMetricsService.recalculate(db, project_id)
@@ -76,14 +78,9 @@ class ProjectMetricsService:
         new_progress         = cls._compute_progress(tasks)
         new_status           = cls._compute_status(tasks)
 
-        if tasks:
-            new_estimated_hours = cls._compute_estimated_hours(tasks)
-            new_planned_start   = cls._compute_planned_start(tasks)
-            new_planned_end     = cls._compute_planned_end(tasks)
-        else:
-            new_estimated_hours = round(float(project.estimated_hours or 0.0), 2)
-            new_planned_start   = project.planned_start_date
-            new_planned_end     = project.planned_end_date
+        new_estimated_hours = round(float(project.estimated_hours or 0.0), 2)
+        new_planned_start   = project.planned_start_date
+        new_planned_end     = project.planned_end_date
 
         # ── 3. Capture old values for audit ─────────────────────────────────
         old_values = {

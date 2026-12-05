@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import and_, func, select
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.models.employee import Employee
 from app.models.project import Project
@@ -246,19 +247,29 @@ class ProjectService:
                 if task_count > 0:
                     raise ValueError("Cannot change the department of a project that has tasks created under it.")
 
-        # Validate estimated_hours editability (editable only before tasks exist)
+        # Validate estimated_hours against already-allocated active task hours
         if "estimated_hours" in update_data:
             if update_data["estimated_hours"] is None:
                 update_data.pop("estimated_hours")
-            elif task_count > 0:
+            else:
+                from app.models.task import Task
+                allocated_hours = round(float(
+                    self.db.scalar(
+                        select(func.coalesce(func.sum(Task.estimated_hours), 0)).where(
+                            and_(
+                                Task.project_id == id,
+                                Task.is_active == True,  # noqa: E712
+                                Task.status != "CANCELLED",
+                            )
+                        )
+                    ) or 0.0
+                ), 2)
                 requested_hours = round(float(update_data["estimated_hours"]), 2)
-                current_hours = round(float(project.estimated_hours or 0.0), 2)
-                if requested_hours != current_hours:
+                if requested_hours < allocated_hours:
                     raise ValueError(
-                        "Cannot manually update estimated hours once tasks exist on this part. "
-                        "Update task estimated hours instead."
+                        f"Part estimated hours ({requested_hours}h) cannot be less than "
+                        f"total estimated hours already allocated to active tasks ({allocated_hours}h)."
                     )
-                update_data.pop("estimated_hours")
 
         # Validate client if changed
         if "client_id" in update_data:
@@ -678,6 +689,61 @@ class ProjectService:
                 "actual_hours": round(float(dr.actual_hours or 0.0), 1),
             })
 
+        # Get individual task details & effort breakdown for this project
+        from app.models.task_assignment import TaskAssignment
+
+        task_stmt = (
+            select(Task)
+            .options(
+                joinedload(Task.team),
+                selectinload(Task.assignments).joinedload(TaskAssignment.employee),
+            )
+            .where(and_(Task.project_id == id, Task.is_active == True))  # noqa: E712
+            .order_by(Task.task_code, Task.created_at)
+        )
+        project_tasks = self.db.scalars(task_stmt).unique().all()
+
+        task_stats = []
+        for t in project_tasks:
+            t_planned = float(t.estimated_hours or 0.0)
+            t_actual = float(t.actual_hours or 0.0)
+            t_progress = float(t.progress or 0.0)
+            t_completed = t_progress * t_planned
+            t_remaining = max(0.0, t_planned - t_completed)
+
+            if t_planned > 0:
+                t_completion_pct = round((t_completed / t_planned) * 100.0, 1)
+            elif t_progress > 0:
+                t_completion_pct = round(t_progress * 100.0, 1)
+            else:
+                t_completion_pct = 100.0 if t.status in ("COMPLETED", "CANCELLED") else 0.0
+
+            assignees = []
+            for a in (t.assignments or []):
+                if a.status != "CANCELLED" and a.employee:
+                    full_name = f"{a.employee.first_name} {a.employee.last_name}".strip()
+                    assignees.append(full_name or a.employee.employee_code)
+
+            task_stats.append({
+                "id": str(t.id),
+                "task_code": t.task_code,
+                "title": t.title,
+                "team_name": t.team.team_name if t.team else None,
+                "department_category": t.department_category,
+                "status": t.status,
+                "priority": t.priority,
+                "assignees": assignees,
+                "planned_start_date": t.planned_start_date.isoformat() if t.planned_start_date else None,
+                "planned_end_date": t.planned_end_date.isoformat() if t.planned_end_date else None,
+                "actual_start_date": t.actual_start_date.isoformat() if t.actual_start_date else None,
+                "actual_end_date": t.actual_end_date.isoformat() if t.actual_end_date else None,
+                "planned_hours": round(t_planned, 2),
+                "actual_hours": round(t_actual, 2),
+                "completed_hours": round(t_completed, 2),
+                "remaining_hours": round(t_remaining, 2),
+                "completion_pct": t_completion_pct,
+            })
+
         return {
             "project_id": str(id),
             "project_code": project.project_code,
@@ -697,6 +763,7 @@ class ProjectService:
             "total_teams_involved": len(teams_involved),
             "team_stats": team_stats,
             "department_stats": department_stats,
+            "task_stats": task_stats,
         }
 
     def recalculate_all(self) -> dict:

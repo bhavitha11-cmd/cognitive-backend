@@ -23,11 +23,12 @@ class SchedulingService:
         return set(results)
 
     @staticmethod
-    def get_remaining_hours_today(office_end_hour: float = 18.0) -> float:
+    def get_remaining_hours_today(office_end_hour: float = 18.0, db: Session | None = None) -> float:
         now = datetime.now()
         current_time_float = now.hour + now.minute / 60.0
         remaining = office_end_hour - current_time_float
-        return min(8.0, max(0.0, remaining))
+        daily_hours = WorkingDayEngine._get_daily_hours(db) if db is not None else 8.0
+        return min(daily_hours, max(0.0, remaining))
 
     @classmethod
     def calculate_working_hours(cls, start_date: date, end_date: date, db: Session) -> float:

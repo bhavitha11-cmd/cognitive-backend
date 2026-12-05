@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 from typing import Optional
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 VALID_STATUSES = {"Yet To Start", "In Progress", "Completed", "Cancelled", "On Hold"}
 VALID_PRIORITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
@@ -29,6 +29,16 @@ class ProjectCreate(BaseModel):
     tok_form: str | None = Field(None, max_length=5000)
     feedback_status: str = "PENDING"
     status_reason: str | None = Field(None, max_length=5000)
+
+    @model_validator(mode="after")
+    def validate_planned_date_range(self) -> "ProjectCreate":
+        if (
+            self.planned_start_date
+            and self.planned_end_date
+            and self.planned_end_date < self.planned_start_date
+        ):
+            raise ValueError("Planned end date cannot be before start date")
+        return self
 
     @field_validator("status")
     @classmethod
@@ -68,7 +78,7 @@ class ProjectUpdate(BaseModel):
     project_manager_id: uuid.UUID | None = None
     department_id: uuid.UUID | None = None
     # NOTE: status, actual_start_date, and actual_end_date are system-managed.
-    # estimated_hours is editable only while a part has no active tasks.
+    # estimated_hours remains editable as long as it is >= SUM(active non-cancelled task estimated_hours).
     priority: str | None = None
     is_billable: bool | None = None
     planned_start_date: date | None = None
