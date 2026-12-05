@@ -172,7 +172,7 @@ class ProjectService:
             if not pm:
                 raise ValueError(f"Employee (project manager) with id {data.project_manager_id} not found")
 
-        # Live Scheduling Logic: Calculate planned_end_date and validate capacity
+        # Live Scheduling Logic: Auto-suggest planned_end_date only when omitted; allow custom end dates >= start date
         planned_start = data.planned_start_date
         planned_end = data.planned_end_date
         est_hours = float(data.estimated_hours or 0.0)
@@ -180,12 +180,8 @@ class ProjectService:
         if planned_start and est_hours > 0 and not planned_end:
             planned_end = SchedulingService.calculate_end_date(planned_start, est_hours, self.db)
 
-        if planned_start and planned_end:
-            if planned_start > planned_end:
-                raise ValueError("Planned start date cannot be after planned end date")
-            capacity = SchedulingService.calculate_working_hours(planned_start, planned_end, self.db)
-            if est_hours > capacity:
-                raise ValueError("The selected date range does not provide enough working hours for the estimated effort.")
+        if planned_start and planned_end and planned_start > planned_end:
+            raise ValueError("Planned start date cannot be after planned end date")
 
         payload = data.model_dump()
         payload["project_code"] = payload.pop("part_number")
@@ -287,7 +283,7 @@ class ProjectService:
                     f"Employee (project manager) with id {update_data['project_manager_id']} not found"
                 )
 
-        # Live Scheduling Logic: Calculate planned_end_date and validate capacity
+        # Live Scheduling Logic: Auto-suggest planned_end_date only when omitted; allow custom end dates >= start date
         planned_start = update_data.get("planned_start_date", project.planned_start_date)
         planned_end = update_data.get("planned_end_date", project.planned_end_date)
         est_hours = update_data.get("estimated_hours", project.estimated_hours)
@@ -300,12 +296,31 @@ class ProjectService:
             planned_end = SchedulingService.calculate_end_date(planned_start, est_hours, self.db)
             update_data["planned_end_date"] = planned_end
 
-        if planned_start and planned_end:
-            if planned_start > planned_end:
-                raise ValueError("Planned start date cannot be after planned end date")
-            capacity = SchedulingService.calculate_working_hours(planned_start, planned_end, self.db)
-            if est_hours > capacity:
-                raise ValueError("The selected date range does not provide enough working hours for the estimated effort.")
+        if planned_start and planned_end and planned_start > planned_end:
+            raise ValueError("Planned start date cannot be after planned end date")
+
+        if "planned_start_date" in update_data or "planned_end_date" in update_data:
+            from app.models.task import Task
+            active_tasks = self.db.scalars(
+                select(Task).where(and_(Task.project_id == id, Task.is_active == True))  # noqa: E712
+            ).all()
+            for t in active_tasks:
+                if planned_start:
+                    if (t.planned_start_date and t.planned_start_date < planned_start) or (
+                        t.planned_end_date and t.planned_end_date < planned_start
+                    ):
+                        raise ValueError(
+                            f"Part planned start date ({planned_start}) cannot be after existing task "
+                            f"'{t.task_code}' dates ({t.planned_start_date} to {t.planned_end_date})."
+                        )
+                if planned_end:
+                    if (t.planned_start_date and t.planned_start_date > planned_end) or (
+                        t.planned_end_date and t.planned_end_date > planned_end
+                    ):
+                        raise ValueError(
+                            f"Part planned end date ({planned_end}) cannot be before existing task "
+                            f"'{t.task_code}' dates ({t.planned_start_date} to {t.planned_end_date})."
+                        )
 
         old_values = {k: getattr(project, k, None) for k in update_data}
 

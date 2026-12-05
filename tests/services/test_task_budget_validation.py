@@ -461,3 +461,41 @@ def test_task1_3h_and_task2_7h_blocked_same_day_allowed_across_two_days(
     assert avail_dec10["booked_hours"] == 2.0
     assert avail_dec10["available_capacity"] == 6.0
 
+
+def test_part_allows_custom_earlier_end_date_with_parallel_hours_and_protects_tasks(
+    db_session: Session,
+):
+    # 18h Part starting Dec 7 can use custom Dec 7 or Dec 8 end date (parallel tasks across assignees)
+    emp, part, team, proj_svc = _seed_part_and_team(
+        db_session,
+        part_hours=18.0,
+        planned_start_date=date(2026, 12, 7),
+        planned_end_date=date(2026, 12, 7),
+        working_hours_per_day=8.0,
+    )
+    assert part.planned_start_date == date(2026, 12, 7)
+    assert part.planned_end_date == date(2026, 12, 7)
+
+    # Can also move Part end date to Dec 10 and then back to Dec 8 while no tasks conflict
+    moved_out = proj_svc.update(part.id, ProjectUpdate(planned_end_date=date(2026, 12, 10)))
+    assert moved_out.planned_end_date == date(2026, 12, 10)
+    moved_in = proj_svc.update(part.id, ProjectUpdate(planned_end_date=date(2026, 12, 8)))
+    assert moved_in.planned_end_date == date(2026, 12, 8)
+
+    # If a task exists on Dec 8 -> Dec 8 (or Dec 7 -> Dec 8), shrinking Part end date to Dec 7 must fail
+    task_svc = TaskService(db_session, current_user_id=emp.id)
+    task_svc.create(
+        TaskCreate(
+            project_id=part.id,
+            task_code=f"{part.part_number}-001",
+            title="Parallel Task",
+            team_id=team.id,
+            estimated_hours=6.0,
+            planned_start_date=date(2026, 12, 7),
+            planned_end_date=date(2026, 12, 8),
+        )
+    )
+    with pytest.raises(ValueError, match="cannot be before existing task"):
+        proj_svc.update(part.id, ProjectUpdate(planned_end_date=date(2026, 12, 7)))
+
+
