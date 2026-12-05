@@ -259,7 +259,7 @@ def update_task(
     user_ctx: UserContext = Depends(require_data_access),
     db: Session = Depends(get_db),
 ):
-    from app.core.rbac import DataAccessLevel
+    from app.core.rbac import DataAccessLevel, can_manage_assigned_project
     from app.models.task import Task as TaskModel
 
     # Load existing task to check ownership
@@ -267,10 +267,18 @@ def update_task(
     if not existing_task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
 
+    can_manage_project = can_manage_assigned_project(
+        db,
+        user_ctx,
+        existing_task.project.project_manager_id if existing_task.project else None,
+        feature_key="tasks",
+        action="update",
+    )
+
     # Verify that the user has visibility to the task
     from app.repositories.task_repository import TaskRepository
     task_repo = TaskRepository(db)
-    if not task_repo.is_visible_to_user(id, user_ctx):
+    if not can_manage_project and not task_repo.is_visible_to_user(id, user_ctx):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to view/edit this task"
@@ -297,7 +305,7 @@ def update_task(
             is_subordinate_task = True
             break
 
-    is_manager = is_subordinate_task or (existing_task.created_by in subordinate_ids)
+    is_manager = is_subordinate_task or (existing_task.created_by in subordinate_ids) or can_manage_project
 
     # Deny access if not creator, admin, manager, or assignee
     if not is_creator and not is_admin and not is_manager and not is_assignee:

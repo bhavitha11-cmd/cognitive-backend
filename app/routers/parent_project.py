@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database.session import get_db
 from app.dependencies import get_current_user, require_permission
-from app.core.rbac import UserContext, require_data_access
+from app.core.rbac import UserContext, can_manage_assigned_project, require_data_access
 from app.schemas.common import APIResponse
 from app.schemas.parent_project import ParentProjectCreate, ParentProjectUpdate, ParentProjectResponse
 from app.schemas.project import ProjectResponse
@@ -286,10 +286,24 @@ def update_parent_project(
     body: ParentProjectUpdate,
     db: Session = Depends(get_db),
     current_user_id: str = Depends(get_current_user),
+    user_ctx: UserContext = Depends(require_data_access),
 ):
     parent = db.get(ParentProject, id)
     if not parent or not parent.is_active:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+
+    if not can_manage_assigned_project(
+        db,
+        user_ctx,
+        parent.project_manager_id,
+        parent.created_by,
+        feature_key="projects",
+        action="update",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the project manager, creator, or an administrator can edit this project",
+        )
 
     current_uid = uuid.UUID(current_user_id)
     update_data = body.model_dump(exclude_unset=True)

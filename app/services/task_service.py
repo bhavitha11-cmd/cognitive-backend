@@ -161,25 +161,29 @@ class TaskService:
                 employee_id=data.assigned_employee_id,
             )
 
-        # Enforce: only project members, PM, or admins can create tasks
+        # Enforce: only project members, PM (and upper reporting managers), admins, or ALL/COMPANY scope can create tasks
         if user_context is not None:
-            from app.core.rbac import DataAccessLevel
-            if not (user_context.is_super_admin or user_context.data_access_level == DataAccessLevel.FULL):
-                is_pm = (project.project_manager_id == user_context.employee_id)
-                if not is_pm:
-                    from app.models.project_member import ProjectMember
-                    member = self.db.scalars(
-                        select(ProjectMember).where(
-                            ProjectMember.project_id == data.project_id,
-                            ProjectMember.employee_id == user_context.employee_id,
-                            ProjectMember.left_at.is_(None),
-                        )
-                    ).first()
-                    if not member:
-                        raise ValueError(
-                            "You are not a member of this project. "
-                            "Only project members, the project manager, or an admin can create tasks."
-                        )
+            from app.core.rbac import can_manage_assigned_project
+            if not can_manage_assigned_project(
+                self.db,
+                user_context,
+                getattr(project, "project_manager_id", None),
+                feature_key="tasks",
+                action="create",
+            ):
+                from app.models.project_member import ProjectMember
+                member = self.db.scalars(
+                    select(ProjectMember).where(
+                        ProjectMember.project_id == data.project_id,
+                        ProjectMember.employee_id == user_context.employee_id,
+                        ProjectMember.left_at.is_(None),
+                    )
+                ).first()
+                if not member:
+                    raise ValueError(
+                        "You are not a member of this project. "
+                        "Only project members, the project manager, or an admin can create tasks."
+                    )
 
         # Validate task_code uniqueness within project
         existing = self.repo.get_by_code_and_project(data.task_code, data.project_id)

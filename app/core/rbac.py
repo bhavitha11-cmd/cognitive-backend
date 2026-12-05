@@ -146,3 +146,46 @@ async def require_data_access(
     Use this in endpoint signatures to get the current user's RBAC context.
     """
     return get_user_context(db, current_user_id)
+
+
+def can_manage_assigned_project(
+    db: Session,
+    user_ctx: UserContext,
+    project_manager_id: UUID | None,
+    created_by: UUID | None = None,
+    *,
+    feature_key: str | None = None,
+    action: str | None = None,
+) -> bool:
+    """Return True if the user can manage a Project/Part/Task via Super Admin, FULL
+    data access, ALL/COMPANY feature scope, PM/creator ownership, or reporting
+    hierarchy above the assigned Project Manager."""
+    if user_ctx.is_super_admin or user_ctx.data_access_level == DataAccessLevel.FULL:
+        return True
+
+    if feature_key and action:
+        from app.services.auth_engine_service import AuthorizationEngine
+
+        scope = AuthorizationEngine(db)._resolve_scope(
+            user_ctx.employee_id, feature_key, action
+        )
+        if scope in ("ALL", "COMPANY"):
+            return True
+
+    if project_manager_id is not None and project_manager_id == user_ctx.employee_id:
+        return True
+
+    if created_by is not None and created_by == user_ctx.employee_id:
+        return True
+
+    if project_manager_id is not None:
+        from app.services.organization_hierarchy_service import (
+            OrganizationHierarchyService,
+        )
+
+        if OrganizationHierarchyService(db).is_manager_of(
+            user_ctx.employee_id, project_manager_id
+        ):
+            return True
+
+    return False

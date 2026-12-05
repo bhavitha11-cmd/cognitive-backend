@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database.session import get_db
 from app.dependencies import get_current_user, require_permission
-from app.core.rbac import UserContext, require_data_access
+from app.core.rbac import UserContext, can_manage_assigned_project, require_data_access
 from app.schemas.common import APIResponse
 from app.schemas.project import (
     VALID_STATUSES,
@@ -210,17 +210,19 @@ def update_part(
     service=Depends(_get_service),
     user_ctx: UserContext = Depends(require_data_access),
 ):
-    from app.core.rbac import DataAccessLevel
     try:
         project_obj = service.repo.get_by_id(id)
         if not project_obj:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part not found")
 
-        is_admin = user_ctx.is_super_admin or user_ctx.data_access_level == DataAccessLevel.FULL
-        is_pm = (project_obj.project_manager_id == user_ctx.employee_id)
-        is_creator = (project_obj.created_by == user_ctx.employee_id)
-
-        if not is_admin and not is_pm and not is_creator:
+        if not can_manage_assigned_project(
+            service.db,
+            user_ctx,
+            project_obj.project_manager_id,
+            project_obj.created_by,
+            feature_key="parts",
+            action="update",
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the project manager, creator, or an administrator can edit this part"
@@ -247,17 +249,19 @@ def delete_part(
     service=Depends(_get_service),
     user_ctx: UserContext = Depends(require_data_access),
 ):
-    from app.core.rbac import DataAccessLevel
     try:
         project_obj = service.repo.get_by_id(id)
         if not project_obj:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part not found")
 
-        is_admin = user_ctx.is_super_admin or user_ctx.data_access_level == DataAccessLevel.FULL
-        is_pm = (project_obj.project_manager_id == user_ctx.employee_id)
-        is_creator = (project_obj.created_by == user_ctx.employee_id)
-
-        if not is_admin and not is_pm and not is_creator:
+        if not can_manage_assigned_project(
+            service.db,
+            user_ctx,
+            project_obj.project_manager_id,
+            project_obj.created_by,
+            feature_key="parts",
+            action="delete",
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the project manager, creator, or an administrator can delete this part"
@@ -309,12 +313,30 @@ def update_part_status(
     id: uuid.UUID,
     body: StatusPatchBody,
     service=Depends(_get_service),
+    user_ctx: UserContext = Depends(require_data_access),
 ):
     new_status = body.status
     if new_status not in VALID_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Invalid status '{new_status}'. Must be one of: {sorted(VALID_STATUSES)}",
+        )
+
+    project_obj = service.repo.get_by_id(id)
+    if not project_obj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part not found")
+
+    if not can_manage_assigned_project(
+        service.db,
+        user_ctx,
+        project_obj.project_manager_id,
+        project_obj.created_by,
+        feature_key="parts",
+        action="update",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the project manager, creator, or an administrator can update this part status",
         )
 
     try:
