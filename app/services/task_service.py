@@ -381,9 +381,12 @@ class TaskService:
         old_values = {k: getattr(task, k, None) for k in update_data}
         task = self.repo.update(task, update_data)
 
-        # Keep single active assignment schedule/hours synced if assignee did not change
-        if not has_assignee_field and (hours_changed or dates_changed):
-            active_assigns = [a for a in (task.assignments or []) if a.status != "CANCELLED"]
+        active_assigns = [a for a in (task.assignments or []) if a.status != "CANCELLED"]
+        current_emp_id = active_assigns[0].employee_id if active_assigns else None
+        assignee_changed = has_assignee_field and (assigned_employee_id != current_emp_id)
+
+        # Keep single active assignment schedule/hours synced when assignee did not change
+        if not assignee_changed and (hours_changed or dates_changed):
             if len(active_assigns) == 1:
                 assign = active_assigns[0]
                 assign_updates = {}
@@ -397,40 +400,35 @@ class TaskService:
                     self.repo.update_assignment(assign, assign_updates)
 
         # Handle assignee changes
-        if has_assignee_field:
-            active_assigns = [a for a in (task.assignments or []) if a.status != "CANCELLED"]
-            current_emp_id = active_assigns[0].employee_id if active_assigns else None
-            
-            # If the assignee has changed
-            if assigned_employee_id != current_emp_id:
-                # Cancel existing active assignments
-                for a in active_assigns:
-                    self.repo.update_assignment(a, {"status": "CANCELLED"})
-                
-                # If a new employee is assigned, create assignment
-                if assigned_employee_id:
-                    employee = self.db.get(Employee, assigned_employee_id)
-                    if not employee:
-                        raise ValueError(f"Employee with id {assigned_employee_id} not found")
-                    if not employee.is_active:
-                        raise ValueError("Cannot assign an inactive employee to a task")
-                    
-                    assignment_data = {
-                        "task_id": task.id,
-                        "employee_id": assigned_employee_id,
-                        "assigned_by": self.current_user_id,
-                        "assigned_hours": float(task.estimated_hours or 0),
-                        "planned_start_date": task.planned_start_date,
-                        "planned_end_date": task.planned_end_date,
-                        "notes": "Assigned on task update",
-                        "status": "ASSIGNED",
-                    }
-                    assignment = self.repo.create_assignment(assignment_data)
+        if assignee_changed:
+            # Cancel existing active assignments
+            for a in active_assigns:
+                self.repo.update_assignment(a, {"status": "CANCELLED"})
 
-                    # Trigger Task Continuity check for newly updated assignment
-                    from app.services.task_continuity_service import TaskContinuityService
-                    continuity_svc = TaskContinuityService(self.db, self.current_user_id)
-                    continuity_svc.check_and_create_risk_for_assignment(assignment)
+            # If a new employee is assigned, create assignment
+            if assigned_employee_id:
+                employee = self.db.get(Employee, assigned_employee_id)
+                if not employee:
+                    raise ValueError(f"Employee with id {assigned_employee_id} not found")
+                if not employee.is_active:
+                    raise ValueError("Cannot assign an inactive employee to a task")
+
+                assignment_data = {
+                    "task_id": task.id,
+                    "employee_id": assigned_employee_id,
+                    "assigned_by": self.current_user_id,
+                    "assigned_hours": float(task.estimated_hours or 0),
+                    "planned_start_date": task.planned_start_date,
+                    "planned_end_date": task.planned_end_date,
+                    "notes": "Assigned on task update",
+                    "status": "ASSIGNED",
+                }
+                assignment = self.repo.create_assignment(assignment_data)
+
+                # Trigger Task Continuity check for newly updated assignment
+                from app.services.task_continuity_service import TaskContinuityService
+                continuity_svc = TaskContinuityService(self.db, self.current_user_id)
+                continuity_svc.check_and_create_risk_for_assignment(assignment)
 
         AuditService.log(
             self.db, "task", id, "UPDATE",
@@ -490,6 +488,14 @@ class TaskService:
         existing = self.repo.get_assignment(task_id, data.employee_id)
         if existing:
             raise ValueError("Employee is already assigned to this task")
+
+        self._validate_schedule_capacity(
+            planned_start=data.planned_start_date or task.planned_start_date,
+            planned_end=data.planned_end_date or task.planned_end_date,
+            estimated_hours=data.assigned_hours,
+            employee_id=data.employee_id,
+            exclude_task_id=task_id,
+        )
 
         assignment_data = {
             "task_id": task_id,
@@ -610,12 +616,35 @@ class TaskService:
             scan_min = min(scan_min, start_date)
             scan_max = max(scan_max, start_date + timedelta(days=365))
 
+        parsed_bookings: list[tuple[date, date, float]] = []
         for assignment, task in rows:
-            t_start = assignment.planned_start_date or task.planned_start_date
-            t_end = assignment.planned_end_date or task.planned_end_date
-            if t_start and t_start < scan_min:
+            is_auto_assign = assignment.notes in (
+                "Auto-assigned on task creation",
+                "Assigned on task update",
+            )
+            t_start = (
+                (task.planned_start_date or assignment.planned_start_date)
+                if is_auto_assign
+                else (assignment.planned_start_date or task.planned_start_date)
+            )
+            t_end = (
+                (task.planned_end_date or assignment.planned_end_date)
+                if is_auto_assign
+                else (assignment.planned_end_date or task.planned_end_date)
+            )
+            t_hours = float(
+                assignment.assigned_hours
+                if assignment.assigned_hours and float(assignment.assigned_hours) > 0
+                else (task.estimated_hours or 0.0)
+            )
+            if not t_start or t_hours <= 0:
+                continue
+            if not t_end or t_end < t_start:
+                t_end = t_start
+            parsed_bookings.append((t_start, t_end, t_hours))
+            if t_start < scan_min:
                 scan_min = t_start
-            if t_end and t_end > scan_max:
+            if t_end > scan_max:
                 scan_max = t_end
 
         daily_hours, working_days, weekend_days, off_rules, holidays = (
@@ -627,19 +656,9 @@ class TaskService:
                 d, working_days, weekend_days, off_rules, holidays
             )
 
+        parsed_bookings.sort(key=lambda b: (b[0], b[1]))
         booked_by_date: dict[date, float] = {}
-        for assignment, task in rows:
-            t_start = assignment.planned_start_date or task.planned_start_date
-            t_end = assignment.planned_end_date or task.planned_end_date
-            t_hours = float(
-                assignment.assigned_hours
-                if assignment.assigned_hours and float(assignment.assigned_hours) > 0
-                else (task.estimated_hours or 0.0)
-            )
-            if not t_start or t_hours <= 0:
-                continue
-            if not t_end or t_end < t_start:
-                t_end = t_start
+        for t_start, t_end, t_hours in parsed_bookings:
 
             work_days_in_task: list[date] = []
             cur = t_start
@@ -653,7 +672,8 @@ class TaskService:
             else:
                 rem = t_hours
                 for idx, d in enumerate(work_days_in_task):
-                    alloc = rem if idx == len(work_days_in_task) - 1 else min(daily_hours, rem)
+                    day_free = max(0.0, daily_hours - booked_by_date.get(d, 0.0))
+                    alloc = rem if idx == len(work_days_in_task) - 1 else min(day_free, rem)
                     booked_by_date[d] = booked_by_date.get(d, 0.0) + alloc
                     rem = max(0.0, rem - alloc)
                     if rem <= 1e-6:
