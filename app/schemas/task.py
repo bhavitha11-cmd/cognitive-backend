@@ -159,6 +159,8 @@ class TaskResponse(BaseModel):
     description: str | None
     project_id: uuid.UUID
     project_name: str | None = None
+    part_number: str | None = None
+    part_name: str | None = None
     team_id: uuid.UUID
     team_name: str | None = None
     team_code: str | None = None
@@ -195,6 +197,8 @@ class TaskListResponse(BaseModel):
     title: str
     project_id: uuid.UUID
     project_name: str | None = None
+    part_number: str | None = None
+    part_name: str | None = None
     team_id: uuid.UUID
     team_name: str | None = None
     team_code: str | None = None

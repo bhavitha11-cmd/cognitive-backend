@@ -89,6 +89,13 @@ class TaskRepository(BaseRepository):
                     Task.task_code.ilike(pattern),
                     Task.title.ilike(pattern),
                     Task.description.ilike(pattern),
+                    Task.project.has(
+                        or_(
+                            Project.project_code.ilike(pattern),
+                            Project.part_name.ilike(pattern),
+                            Project.name.ilike(pattern),
+                        )
+                    ),
                 )
             )
         return stmt
@@ -297,6 +304,12 @@ class TaskRepository(BaseRepository):
         return list(
             self.db.scalars(
                 select(Task)
+                .options(
+                    joinedload(Task.project),
+                    joinedload(Task.team),
+                    selectinload(Task.assignments).joinedload(TaskAssignment.employee),
+                    selectinload(Task.assignments).joinedload(TaskAssignment.assigner),
+                )
                 .where(Task.project_id == project_id, Task.is_active == True)
                 .order_by(Task.task_code)
             ).unique().all()

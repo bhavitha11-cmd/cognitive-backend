@@ -323,10 +323,23 @@ class ProjectService:
                         )
 
         old_values = {k: getattr(project, k, None) for k in update_data}
+        old_code = project.project_code
+        new_code = update_data.get("project_code")
+        task_renames = (
+            self._plan_task_code_renames(id, old_code, new_code)
+            if new_code is not None and new_code != old_code
+            else []
+        )
 
         try:
-            project = self.repo.update(project, update_data)
-            project = self.repo.get_by_id(project.id)
+            for key, value in update_data.items():
+                setattr(project, key, value)
+
+            if task_renames:
+                self._apply_task_code_renames(task_renames)
+
+            self.db.flush()
+
             AuditService.log(
                 self.db,
                 "project",
@@ -336,16 +349,88 @@ class ProjectService:
                 old_value=old_values,
                 new_value=update_data,
             )
+            for task_obj, old_task_code, new_task_code in task_renames:
+                AuditService.log(
+                    self.db,
+                    "task",
+                    task_obj.id,
+                    "UPDATE",
+                    performed_by=self.current_user_id,
+                    old_value={"task_code": old_task_code},
+                    new_value={"task_code": new_task_code},
+                )
+
             if project.parent_project_id and any(
                 k in update_data for k in ("estimated_hours", "planned_start_date", "planned_end_date", "is_active")
             ):
                 from app.services.parent_project_metrics_service import ParentProjectMetricsService
                 ParentProjectMetricsService.recalculate(self.db, project.parent_project_id)
             self.db.commit()
+            project = self.repo.get_by_id(project.id)
             return self._to_response(project, task_count=task_count, completed_task_count=cc)
         except Exception:
             self.db.rollback()
             raise
+
+    def _plan_task_code_renames(
+        self, project_id: UUID, old_code: str, new_code: str
+    ) -> list[tuple]:
+        """Compute validated task_code updates when a Part's project_code changes."""
+        from app.models.task import Task
+
+        tasks = list(
+            self.db.scalars(select(Task).where(Task.project_id == project_id)).all()
+        )
+        if not tasks:
+            return []
+
+        renames: list[tuple[Task, str, str]] = []
+        unchanged_codes: set[str] = set()
+        old_prefix_lower = f"{old_code.lower()}-"
+        old_code_lower = old_code.lower()
+
+        for task in tasks:
+            tc = task.task_code
+            tc_lower = tc.lower()
+            if tc == old_code or tc_lower == old_code_lower:
+                target_code = new_code
+            elif tc.startswith(f"{old_code}-") or tc_lower.startswith(old_prefix_lower):
+                target_code = f"{new_code}{tc[len(old_code):]}"
+            else:
+                unchanged_codes.add(tc)
+                continue
+
+            if len(target_code) > 100:
+                raise ValueError(
+                    f"Cannot rename part number to '{new_code}': "
+                    f"resulting task code '{target_code}' exceeds 100 characters."
+                )
+            renames.append((task, tc, target_code))
+
+        seen_targets: set[str] = set()
+        for _, _, target_code in renames:
+            if target_code in unchanged_codes or target_code in seen_targets:
+                raise ValueError(
+                    f"Cannot rename part number to '{new_code}': "
+                    f"task code '{target_code}' already exists in this part."
+                )
+            seen_targets.add(target_code)
+
+        return renames
+
+    def _apply_task_code_renames(self, renames: list[tuple]) -> None:
+        """Apply planned task_code renames safely even if old and new code sets overlap."""
+        old_codes = {old_tc for _, old_tc, _ in renames}
+        has_overlap = any(new_tc in old_codes for _, _, new_tc in renames)
+
+        if has_overlap:
+            import uuid as _uuid
+            for task_obj, _, _ in renames:
+                task_obj.task_code = f"__tmp_{_uuid.uuid4().hex[:16]}"
+            self.db.flush()
+
+        for task_obj, _, new_tc in renames:
+            task_obj.task_code = new_tc
 
     def delete(self, id: UUID) -> None:
         project = self.repo.get_by_id(id)

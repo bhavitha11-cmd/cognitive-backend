@@ -922,13 +922,22 @@ class TaskService:
             notes=assignment.notes,
         )
 
+    def _extract_project_fields(self, task: Task) -> tuple[str | None, str | None, str | None]:
+        """Return (project_name, part_number, part_name) safely from task.project."""
+        project = getattr(task, "project", None)
+        if not project:
+            return None, None, None
+        raw_name = getattr(project, "project_name", None) or getattr(project, "name", None)
+        raw_pn = getattr(project, "project_code", None)
+        raw_part_name = getattr(project, "part_name", None)
+        return (
+            raw_name if isinstance(raw_name, str) else None,
+            raw_pn if isinstance(raw_pn, str) else None,
+            raw_part_name if isinstance(raw_part_name, str) else None,
+        )
+
     def _build_response(self, task: Task) -> TaskResponse:
-        project_name = None
-        if hasattr(task, "project") and task.project:
-            project_name = (
-                getattr(task.project, "project_name", None)
-                or getattr(task.project, "name", None)
-            )
+        project_name, part_number, part_name = self._extract_project_fields(task)
 
         scope_name = None
         if hasattr(task, "scope") and task.scope:
@@ -955,6 +964,8 @@ class TaskService:
             description=task.description,
             project_id=task.project_id,
             project_name=project_name,
+            part_number=part_number,
+            part_name=part_name,
             team_id=task.team_id,
             team_name=team_name,
             team_code=team_code,
@@ -984,12 +995,7 @@ class TaskService:
         )
 
     def _build_list_response(self, task: Task) -> TaskListResponse:
-        project_name = None
-        if hasattr(task, "project") and task.project:
-            project_name = (
-                getattr(task.project, "project_name", None)
-                or getattr(task.project, "name", None)
-            )
+        project_name, part_number, part_name = self._extract_project_fields(task)
 
         active_assignments = [
             a for a in (task.assignments or []) if a.status != "CANCELLED"
@@ -1010,6 +1016,8 @@ class TaskService:
             title=task.title,
             project_id=task.project_id,
             project_name=project_name,
+            part_number=part_number,
+            part_name=part_name,
             team_id=task.team_id,
             team_name=team_name,
             team_code=team_code,
