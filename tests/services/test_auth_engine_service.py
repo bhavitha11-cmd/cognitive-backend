@@ -100,3 +100,25 @@ def test_can_access_record_department_scope(db, engine):
         assert engine.can_access_record(user_id, "projects", "view", record_department_id=dept_id) is True
         # Access denied if department doesn't match
         assert engine.can_access_record(user_id, "projects", "view", record_department_id=other_dept_id) is False
+
+
+def test_is_super_admin_honors_role_flag_and_codes(db, engine):
+    user_id = uuid.uuid4()
+
+    custom_super_role = MagicMock()
+    custom_super_role.role_code = "FOUNDER"
+    custom_super_role.is_super_admin = True
+    db.scalars.return_value.all.return_value = [custom_super_role]
+    assert engine._is_super_admin(user_id) is True
+
+    normal_role = MagicMock()
+    normal_role.role_code = "MANAGER"
+    normal_role.is_super_admin = False
+    db.scalars.return_value.all.return_value = [normal_role]
+    assert engine._is_super_admin(user_id) is False
+
+    admin_code_role = MagicMock()
+    admin_code_role.role_code = "CEO"
+    admin_code_role.is_super_admin = False
+    db.scalars.return_value.all.return_value = [admin_code_role]
+    assert engine._is_super_admin(user_id) is True

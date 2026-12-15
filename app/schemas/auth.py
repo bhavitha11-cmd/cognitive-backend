@@ -68,6 +68,7 @@ class UserMeResponse(BaseModel):
     roles: list[str]
     role_codes: list[str] = []
     data_access_level: str = "SELF"
+    is_super_admin: bool = False
     permissions: list[PermissionDetail]
     # New: scope-based permissions grouped by module for sidebar + matrix
     module_permissions: list[ModulePermissionDetail] = []

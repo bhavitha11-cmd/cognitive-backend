@@ -450,7 +450,7 @@ def get_me(
     from app.core.rbac import get_user_context
     user_ctx = get_user_context(db, current_user_id)
 
-    is_super_admin = bool(set(role_codes) & SUPER_ADMIN_CODES)
+    is_super_admin = user_ctx.is_super_admin or bool(set(role_codes) & SUPER_ADMIN_CODES)
 
     # Super-admin gets full access on all legacy modules
     if is_super_admin:
@@ -486,6 +486,7 @@ def get_me(
             roles=roles,
             role_codes=role_codes,
             data_access_level=user_ctx.data_access_level.value,
+            is_super_admin=is_super_admin,
             permissions=permissions_list,
             module_permissions=module_permissions,
             department_id=employee.department_id,

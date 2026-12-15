@@ -196,8 +196,8 @@ class AuthorizationEngine:
 
     def _is_super_admin(self, user_id: UUID) -> bool:
         """Check if the user holds any super-admin role."""
-        role_codes = self.db.scalars(
-            select(Role.role_code)
+        roles = self.db.scalars(
+            select(Role)
             .join(EmployeeRole, EmployeeRole.role_id == Role.id)
             .where(
                 EmployeeRole.employee_id == user_id,
@@ -205,7 +205,10 @@ class AuthorizationEngine:
                 Role.is_active == True,
             )
         ).all()
-        return any(code in SUPER_ADMIN_CODES for code in role_codes)
+        return any(
+            role.role_code in SUPER_ADMIN_CODES or getattr(role, "is_super_admin", False)
+            for role in roles
+        )
 
     def _resolve_scope(self, user_id: UUID, feature_key: str, action: str) -> str:
         """Look up the highest-privilege scope for this user × feature × action.

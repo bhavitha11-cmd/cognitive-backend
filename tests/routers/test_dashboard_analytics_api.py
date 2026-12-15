@@ -132,3 +132,123 @@ class TestDashboardAnalyticsApi:
             assert resp.status_code == 200
             body = resp.json()
             assert body["success"] is True
+
+
+class TestDashboardFeatureKeyPermissions:
+    @pytest.mark.asyncio
+    async def test_executive_allows_executive_dashboard_only(self, async_client):
+        def _has_perm(self, user_id, feature_key, action):
+            return feature_key == "executive_dashboard" and action == "view"
+
+        with (
+            patch("app.services.auth_engine_service.AuthorizationEngine.has_permission", _has_perm),
+            patch("app.routers.dashboard_analytics.get_cache", return_value=None),
+            patch("app.routers.dashboard_analytics.set_cache", return_value=True),
+            patch.object(ExecutiveDashboardService, "get_summary") as mock_svc,
+        ):
+            mock_svc.return_value = ExecutiveSummary(
+                total_projects=2,
+                active_projects=1,
+                completed_projects=1,
+                delayed_projects=0,
+                company_utilization_percentage=50.0,
+            )
+            resp = await async_client.get("/api/v1/dashboard-analytics/executive/summary")
+            assert resp.status_code == 200
+
+            # Should NOT allow team-leader when only executive_dashboard is granted
+            tl_resp = await async_client.get("/api/v1/dashboard-analytics/team-leader/summary")
+            assert tl_resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_team_leader_allows_team_leader_dashboard_and_denies_my_dashboard_only(self, async_client):
+        with (
+            patch("app.routers.dashboard_analytics.get_cache", return_value=None),
+            patch("app.routers.dashboard_analytics.set_cache", return_value=True),
+            patch.object(TeamLeaderDashboardService, "get_summary") as mock_svc,
+        ):
+            mock_svc.return_value = TeamLeadSummary(
+                total_team_members=3,
+                today_attendance_count=2,
+                pending_approvals_count=1,
+            )
+
+            # my_dashboard only -> 403 on team-leader
+            with patch(
+                "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+                lambda self, uid, fk, act: fk == "my_dashboard" and act == "view",
+            ):
+                resp = await async_client.get("/api/v1/dashboard-analytics/team-leader/summary")
+                assert resp.status_code == 403
+
+            # team_leader_dashboard -> 200 on team-leader
+            with patch(
+                "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+                lambda self, uid, fk, act: fk == "team_leader_dashboard" and act == "view",
+            ):
+                resp = await async_client.get("/api/v1/dashboard-analytics/team-leader/summary")
+                assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_analytics_dashboard_allows_private_dashboard_only(self, async_client):
+        from app.services.analytics_service import AnalyticsService
+        from app.schemas.analytics import DashboardStats
+
+        with (
+            patch(
+                "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+                lambda self, uid, fk, act: fk == "private_dashboard" and act == "view",
+            ),
+            patch.object(AnalyticsService, "get_dashboard_stats") as mock_svc,
+        ):
+            mock_svc.return_value = DashboardStats(
+                total_clients=1,
+                total_employees=2,
+                total_projects=3,
+                active_projects=1,
+                total_tasks=4,
+                pending_tasks=1,
+                in_progress_tasks=2,
+                completed_tasks=1,
+                overdue_tasks=0,
+                total_estimated_hours=10.0,
+                total_actual_hours=5.0,
+                overrun_percentage=0.0,
+                present_today=2,
+                active_employees=2,
+            )
+            resp = await async_client.get("/api/v1/analytics/dashboard")
+            assert resp.status_code == 200
+
+        with patch(
+            "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+            lambda self, uid, fk, act: fk == "my_dashboard" and act == "view",
+        ):
+            denied = await async_client.get("/api/v1/analytics/dashboard")
+            assert denied.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_employee_performance_and_load_feature_keys(self, async_client):
+        with (
+            patch(
+                "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+                lambda self, uid, fk, act: fk == "employee_performance" and act == "view",
+            ),
+            patch("app.routers.dashboard_analytics.get_cache", return_value=None),
+            patch("app.routers.dashboard_analytics.set_cache", return_value=True),
+            patch.object(EmployeePerformanceService, "get_rankings", return_value=[]),
+        ):
+            resp = await async_client.get("/api/v1/dashboard-analytics/performance/rankings")
+            assert resp.status_code == 200
+
+        from app.services.planning_service import PlanningService
+
+        with (
+            patch(
+                "app.services.auth_engine_service.AuthorizationEngine.has_permission",
+                lambda self, uid, fk, act: fk == "employee_load_chart" and act == "view",
+            ),
+            patch.object(PlanningService, "get_employee_load_chart_payload", return_value={"rows": []}),
+        ):
+            resp = await async_client.get("/api/v1/dashboard-analytics/employee-load")
+            assert resp.status_code == 200
