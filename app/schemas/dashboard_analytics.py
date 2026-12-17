@@ -188,17 +188,20 @@ class EmployeePerformanceRow(_CamelModel):
     employee_name: str
     department_name: str | None = None
     team_name: str | None = None
-    utilization_percentage: float = 0.0
+    utilization_percentage: float | None = None
     planned_hours: float = 0.0
     actual_hours: float = 0.0
     variance_hours: float = 0.0
-    task_completion_percentage: float = 0.0
+    assigned_tasks_count: int = 0
+    completed_tasks_count: int = 0
+    task_completion_percentage: float | None = None
     average_hours_per_task: float = 0.0
     average_delay_days: float = 0.0
     rework_hours: float = 0.0
-    productivity_score: float = 0.0
-    efficiency_score: float = 0.0
-    timesheet_compliance_score: float = 0.0
+    productivity_score: float | None = None
+    efficiency_score: float | None = None
+    timesheet_compliance_score: float | None = None
+    performance_score: float | None = None
     performance_rank: int = 0
 
 class PerformanceRankingsResponse(_CamelModel):

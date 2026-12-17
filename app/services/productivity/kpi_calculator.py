@@ -523,6 +523,98 @@ class KPICalculator:
         return results
 
     @classmethod
+    def calculate_productivity_percentage_batch(
+        cls,
+        db: Session,
+        employee_ids: list[uuid.UUID],
+        from_date: date,
+        to_date: date,
+        now_utc: datetime,
+    ) -> dict[uuid.UUID, float | None]:
+        if not employee_ids:
+            return {}
+
+        attendances = db.scalars(
+            select(Attendance).where(
+                Attendance.employee_id.in_(employee_ids),
+                Attendance.date >= from_date,
+                Attendance.date <= to_date,
+            )
+        ).all()
+        breaks = db.scalars(
+            select(EmployeeBreak).where(
+                EmployeeBreak.employee_id.in_(employee_ids),
+                EmployeeBreak.date >= from_date,
+                EmployeeBreak.date <= to_date,
+            )
+        ).all()
+        range_start = get_day_boundaries_utc(from_date)[0]
+        range_end = get_day_boundaries_utc(to_date)[1]
+        sessions = db.scalars(
+            select(TaskWorkSession).where(
+                TaskWorkSession.employee_id.in_(employee_ids),
+                TaskWorkSession.start_time >= range_start,
+                TaskWorkSession.start_time <= range_end,
+            )
+        ).all()
+
+        attendance_by_employee: dict[uuid.UUID, list[Attendance]] = {}
+        for attendance in attendances:
+            attendance_by_employee.setdefault(attendance.employee_id, []).append(attendance)
+
+        breaks_by_day: dict[tuple[uuid.UUID, date], list[tuple[datetime, datetime]]] = {}
+        for item in breaks:
+            start = cls._ensure_utc(item.break_start)
+            end = cls._ensure_utc(item.break_end) if item.break_end else now_utc
+            breaks_by_day.setdefault((item.employee_id, item.date), []).append((start, end))
+
+        sessions_by_day: dict[tuple[uuid.UUID, date], list[TaskWorkSession]] = {}
+        for session in sessions:
+            local_date = cls._ensure_utc(session.start_time).astimezone(LOCAL_TZ).date()
+            sessions_by_day.setdefault((session.employee_id, local_date), []).append(session)
+
+        scores: dict[uuid.UUID, float | None] = {}
+        for employee_id in employee_ids:
+            organization_seconds = 0
+            productive_seconds = 0
+            for attendance in attendance_by_employee.get(employee_id, []):
+                if not attendance.clock_in:
+                    continue
+                clock_in = cls._ensure_utc(attendance.clock_in)
+                clock_out = cls._ensure_utc(attendance.clock_out) if attendance.clock_out else now_utc
+                if clock_out <= clock_in:
+                    continue
+
+                presence_seconds = int((clock_out - clock_in).total_seconds())
+                break_intervals = breaks_by_day.get((employee_id, attendance.date), [])
+                clamped_breaks = [
+                    (max(start, clock_in), min(end, clock_out))
+                    for start, end in break_intervals
+                    if max(start, clock_in) < min(end, clock_out)
+                ]
+                merged_breaks = cls.merge_intervals(clamped_breaks)
+                break_seconds = sum(int((end - start).total_seconds()) for start, end in merged_breaks)
+                organization_seconds += max(0, presence_seconds - break_seconds)
+
+                task_intervals: list[tuple[datetime, datetime]] = []
+                for session in sessions_by_day.get((employee_id, attendance.date), []):
+                    task_intervals.extend(cls.extract_session_intervals(session, now_utc))
+                productive_seconds += cls.process_intervals(
+                    clock_in,
+                    clock_out,
+                    task_intervals,
+                    break_intervals,
+                )
+
+            scores[employee_id] = (
+                round(productive_seconds / organization_seconds * 100, 1)
+                if organization_seconds > 0
+                else None
+            )
+
+        return scores
+
+    @classmethod
     def verify_kpi_invariants(cls, raw: dict[str, int], compiled: dict[str, dict[str, Any]]) -> None:
         """
         Validate mathematical invariants of EWPE productivity formulas.

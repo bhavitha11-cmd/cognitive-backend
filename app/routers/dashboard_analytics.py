@@ -237,7 +237,7 @@ def get_executive_individual_performance(
     db: Session = Depends(get_db),
     user_ctx: UserContext = Depends(require_data_access)
 ):
-    key = f"erp:dashboard:executive:indiv-perf:{user_ctx.employee_id}:dept:{department_id}:team:{team_id}:from:{from_date}:to:{to_date}"
+    key = f"erp:dashboard:executive:indiv-perf:v2:{user_ctx.employee_id}:dept:{department_id}:team:{team_id}:from:{from_date}:to:{to_date}"
     cached = get_cache(key)
     if cached:
         try:
@@ -516,7 +516,7 @@ def get_performance_rankings(
     db: Session = Depends(get_db),
     user_ctx: UserContext = Depends(require_data_access)
 ):
-    key = f"erp:dashboard:performance:rankings:{user_ctx.employee_id}:dept:{department_id}:team:{team_id}:from:{from_date}:to:{to_date}"
+    key = f"erp:dashboard:performance:rankings:v2:{user_ctx.employee_id}:dept:{department_id}:team:{team_id}:from:{from_date}:to:{to_date}"
     cached = get_cache(key)
     if cached:
         try:
@@ -550,16 +550,18 @@ def export_performance_rankings(
     writer = csv.writer(output)
     writer.writerow([
         "Rank", "Employee Code", "Employee Name", "Department", "Team",
-        "Utilization %", "Planned Hours", "Actual Hours", "Variance",
-        "Task Completion %", "Average Hours/Task", "Average Delay (Days)",
-        "Rework Hours", "Productivity Score", "Efficiency Score", "Timesheet Compliance"
+        "Performance Score", "Utilization %", "Planned Hours", "Actual Hours", "Variance",
+        "Completed Tasks", "Assigned Tasks", "Task Completion %", "Average Hours/Task",
+        "Average Delay (Days)", "Rework Hours", "Productivity Score", "Efficiency Score",
+        "Timesheet Compliance"
     ])
     
     for r in rankings:
         writer.writerow([
             r.performance_rank, r.employee_code, r.employee_name, r.department_name or "-", r.team_name or "-",
-            r.utilization_percentage, r.planned_hours, r.actual_hours, r.variance_hours,
-            r.task_completion_percentage, r.average_hours_per_task, r.average_delay_days,
+            r.performance_score, r.utilization_percentage, r.planned_hours, r.actual_hours, r.variance_hours,
+            r.completed_tasks_count, r.assigned_tasks_count, r.task_completion_percentage,
+            r.average_hours_per_task, r.average_delay_days,
             r.rework_hours, r.productivity_score, r.efficiency_score, r.timesheet_compliance_score
         ])
         

@@ -12,8 +12,39 @@ from app.models.team import Team
 from app.models.employee_schedule import EmployeeSchedule
 from app.services.dashboard.dashboard_common_service import DashboardCommonService
 from app.services.productivity.kpi_calculator import KPICalculator
-from app.services.productivity.policy_resolver import PolicyResolver
 from app.schemas.dashboard_analytics import EmployeePerformanceRow
+
+PERFORMANCE_WEIGHTS = {
+    "utilization": 0.4,
+    "productivity": 0.3,
+    "task_completion": 0.2,
+    "timesheet_compliance": 0.1,
+}
+
+
+def calculate_performance_score(
+    utilization: float | None,
+    productivity: float | None,
+    task_completion: float | None,
+    timesheet_compliance: float | None,
+) -> float | None:
+    components = (
+        (PERFORMANCE_WEIGHTS["utilization"], utilization),
+        (PERFORMANCE_WEIGHTS["productivity"], productivity),
+        (PERFORMANCE_WEIGHTS["task_completion"], task_completion),
+        (PERFORMANCE_WEIGHTS["timesheet_compliance"], timesheet_compliance),
+    )
+    available = [
+        (weight, min(max(value, 0.0), 100.0))
+        for weight, value in components
+        if value is not None
+    ]
+    if not available:
+        return None
+
+    weight_total = sum(weight for weight, _ in available)
+    return round(sum(weight * value for weight, value in available) / weight_total, 1)
+
 
 class EmployeePerformanceService:
     def __init__(self, db: Session):
@@ -29,7 +60,7 @@ class EmployeePerformanceService:
     ) -> list[EmployeePerformanceRow]:
         today = date.today()
         if not from_date:
-            from_date = today - timedelta(days=30)
+            from_date = today - timedelta(days=29)
         if not to_date:
             to_date = today
 
@@ -60,7 +91,6 @@ class EmployeePerformanceService:
         rows = []
 
         from datetime import timezone
-        rule = PolicyResolver.get_rule(self.db)
         now_utc = datetime.now(timezone.utc)
 
         # Batch Query 1: working days in period (run once!)
@@ -77,7 +107,10 @@ class EmployeePerformanceService:
         # Batch Query 3: latest available hours schedule per employee
         schedules_stmt = (
             select(EmployeeSchedule.employee_id, EmployeeSchedule.available_hours)
-            .where(EmployeeSchedule.employee_id.in_(employee_ids))
+            .where(
+                EmployeeSchedule.employee_id.in_(employee_ids),
+                EmployeeSchedule.week_start_date <= to_date,
+            )
             .order_by(EmployeeSchedule.week_start_date.desc())
         )
         latest_schedules = {}
@@ -139,8 +172,14 @@ class EmployeePerformanceService:
         )
         submitted_days_map = {row[0]: int(row[1] or 0) for row in self.db.execute(submitted_days_stmt).all()}
 
-        # Batch Query 8: daily productivity today raw metrics
-        batch_raw_metrics = KPICalculator.calculate_raw_metrics_batch(self.db, employee_ids, today, now_utc)
+        # Batch Query 8: productivity over the selected period
+        productivity_scores = KPICalculator.calculate_productivity_percentage_batch(
+            self.db,
+            employee_ids,
+            from_date,
+            to_date,
+            now_utc,
+        )
 
         for emp in employees:
             dept_name = emp.department.name if emp.department else None
@@ -152,15 +191,23 @@ class EmployeePerformanceService:
             actual_hours = actual_hours_map.get(emp.id, 0.0)
 
             # Planned capacity
-            weekly_hours = latest_schedules.get(emp.id, 40.0)
-            capacity = working_days * (weekly_hours / 5.0)
-            utilization_pct = (actual_hours / capacity * 100) if capacity > 0 else 0.0
+            weekly_hours = latest_schedules.get(emp.id)
+            capacity = working_days * (weekly_hours / 5.0) if weekly_hours is not None else 0.0
+            utilization_pct = (
+                actual_hours / capacity * 100
+                if capacity > 0
+                else None
+            )
 
             # Tasks Metrics
             assigned_tasks = tasks_by_emp.get(emp.id, [])
             total_tasks_count = len(assigned_tasks)
             completed_tasks_count = sum(1 for t in assigned_tasks if t.status == "COMPLETED")
-            task_completion_pct = (completed_tasks_count / total_tasks_count * 100) if total_tasks_count > 0 else 0.0
+            task_completion_pct = (
+                completed_tasks_count / total_tasks_count * 100
+                if total_tasks_count > 0
+                else None
+            )
 
             planned_hours = sum(float(t.estimated_hours or 0.0) for t in assigned_tasks)
             variance_hours = actual_hours - planned_hours
@@ -180,23 +227,30 @@ class EmployeePerformanceService:
             # Rework Hours
             rework_hours = rework_hours_map.get(emp.id, 0.0)
 
-            # Productivity Score
-            raw_metrics = batch_raw_metrics.get(emp.id, {"presence_seconds": 0, "break_seconds": 0, "productive_seconds": 0})
-            compiled = KPICalculator.compile_kpi_metrics(raw_metrics, rule)
-            productivity_score = compiled.get("productivity_percentage", {}).get("percentage", 0.0)
+            productivity_score = productivity_scores.get(emp.id)
 
             # Efficiency Score — FIX 8: cap at 999.9, floor at 0
             completed_assigned_tasks = [t for t in assigned_tasks if t.status == "COMPLETED"]
             completed_planned = sum(float(t.estimated_hours or 0.0) for t in completed_assigned_tasks)
             completed_actual = sum(float(t.actual_hours or 0.0) for t in completed_assigned_tasks)
             if completed_actual > 0.0:
-                efficiency_score = round(min((completed_planned / completed_actual) * 100, 999.9), 1)
+                efficiency_score = round(min((completed_planned / completed_actual) * 100, 100.0), 1)
             else:
-                efficiency_score = 100.0  # no actual hours logged = no overrun
+                efficiency_score = None
 
             # Timesheet compliance
             submitted_days = submitted_days_map.get(emp.id, 0)
-            timesheet_compliance_score = (submitted_days / working_days * 100) if working_days > 0 else 100.0
+            timesheet_compliance_score = (
+                min(submitted_days / working_days * 100, 100.0)
+                if working_days > 0
+                else None
+            )
+            performance_score = calculate_performance_score(
+                utilization_pct,
+                productivity_score,
+                task_completion_pct,
+                timesheet_compliance_score,
+            )
 
             rows.append(EmployeePerformanceRow(
                 employee_id=emp.id,
@@ -204,29 +258,27 @@ class EmployeePerformanceService:
                 employee_name=f"{emp.first_name} {emp.last_name or ''}".strip(),
                 department_name=dept_name,
                 team_name=team_name,
-                utilization_percentage=round(utilization_pct, 1),
+                utilization_percentage=round(utilization_pct, 1) if utilization_pct is not None else None,
                 planned_hours=round(planned_hours, 1),
                 actual_hours=round(actual_hours, 1),
                 variance_hours=round(variance_hours, 1),
-                task_completion_percentage=round(task_completion_pct, 1),
+                assigned_tasks_count=total_tasks_count,
+                completed_tasks_count=completed_tasks_count,
+                task_completion_percentage=round(task_completion_pct, 1) if task_completion_pct is not None else None,
                 average_hours_per_task=round(average_hours_per_task, 1),
                 average_delay_days=round(average_delay_days, 1),
                 rework_hours=round(rework_hours, 1),
-                productivity_score=round(productivity_score, 1),
-                efficiency_score=round(efficiency_score, 1),
-                timesheet_compliance_score=round(timesheet_compliance_score, 1),
+                productivity_score=productivity_score,
+                efficiency_score=efficiency_score,
+                timesheet_compliance_score=round(timesheet_compliance_score, 1) if timesheet_compliance_score is not None else None,
+                performance_score=performance_score,
                 performance_rank=0
             ))
 
-        def sort_key(row: EmployeePerformanceRow):
-            return (
-                0.4 * row.utilization_percentage + 
-                0.3 * row.productivity_score + 
-                0.2 * row.task_completion_percentage + 
-                0.1 * row.timesheet_compliance_score
-            )
-        
-        rows.sort(key=sort_key, reverse=True)
+        rows.sort(
+            key=lambda row: row.performance_score if row.performance_score is not None else -1.0,
+            reverse=True,
+        )
         for rank, row in enumerate(rows, 1):
             row.performance_rank = rank
 
